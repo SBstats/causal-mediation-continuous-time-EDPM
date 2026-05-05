@@ -1,0 +1,2862 @@
+# Real data analysis (ARIC) — g-computation and causal effect estimates
+
+This notebook reads the EDPM posterior samples produced by
+`EDPM_model_fit.R` (`posterior_samples_EDPM_HypAtBasePopn_N10M4.RDS`)
+and runs the Monte Carlo g-computation algorithm to
+produce the interventional direct, indirect, and total effects of
+antihypertensive medication on age-specific survival in the ARIC
+hypertensive-at-baseline cohort. 
+
+Knit this notebook **after** `EDPM_model_fit.R` has finished and the
+`.RDS` file is present in the same folder.
+
+## Pre-processing steps
+
+```{r, echo=FALSE}
+###############################################################################
+## Load libraries and data
+###############################################################################
+set.seed(1234)
+library(sets)
+library(coda)
+library(haven)
+library(plyr) 
+library(tidyverse)
+library(nlme) 
+library(lme4)
+library(dplyr)
+library(data.table)
+library(car)
+library(ggplot2)
+library(gridExtra)
+library(bayesplot)
+
+library(nimble, warn.conflicts = FALSE)
+
+# Enable Nimble options for saving intermediates and verbose output
+nimbleOptions(saveIntermediates = TRUE)  # Saves generated C++ code files
+nimbleOptions(verbose = TRUE)           # Provides detailed compilation output
+
+ARIC_DATA = read.delim("ARIC_2025.txt")
+
+ARIC_workdf = data.frame(ARIC_DATA)
+head(ARIC_workdf)
+
+# Define Mean BP
+MeanBP = (ARIC_workdf$SBP + ARIC_workdf$DBP)/2
+ARIC_workdf$MeanBP = MeanBP
+
+
+
+
+setDT(ARIC_workdf)
+ARIC_workdf_wide = dcast(ARIC_workdf, ID_FINAL + SEX+ EDU +RACE + ENROLL_YR + BIRTH_YR + LAST_CONTACT_YR
+                         ~ EXAM, 
+                         value.var = c("AGE", "BMI", "FOLLOWUPYRS",
+                                       "RXHYP","SMOKE_STATUS_BIN",
+                                       "MeanBP",
+                                       "CVD_DTH","TOT_DTH", "GLUCOSE",
+                                       "HXDIAB","TOT_HDL_CHL_RATIO"))
+
+# Define DIAB at baseline
+diab_baseline = ifelse(ARIC_workdf_wide$GLUCOSE_1 >= 126 | ARIC_workdf_wide$HXDIAB_1 ==1, 1,0) 
+
+ARIC_workdf_wide$diab_baseline = diab_baseline
+head(ARIC_workdf_wide)
+
+
+
+
+
+#................................CREATE OUTCOME VARIABLES............................//
+
+#delta indicates CVD death vs censoring
+
+delta = ARIC_workdf_wide$CVD_DTH_1
+ARIC_workdf_wide$delta = delta
+
+
+ARIC_workdf$delta = ARIC_workdf$CVD_DTH
+
+
+
+
+ageAtDeathOrCensor = ARIC_workdf_wide$AGE_1 + ARIC_workdf_wide$FOLLOWUPYRS_1 #baseline age + follow-up years remaining at visit 1
+ARIC_workdf_wide$T_i = ageAtDeathOrCensor
+
+
+
+
+
+ARIC_workdf$T_i <- ave(rep(ageAtDeathOrCensor, table(ARIC_workdf$ID_FINAL)), ARIC_workdf$ID_FINAL, FUN = rep)
+
+#head(ARIC_workdf_wide)
+
+
+
+
+
+
+
+
+
+##################################################################################
+#### INPUT DATA (Individuals who are hypertensive (at baseline) in ARIC) #########
+
+
+library(dplyr)
+#Create a new variable hyp_at_baseline
+ARIC_workdf <- ARIC_workdf %>%
+  group_by(ID_FINAL) %>%
+  mutate(hyp_at_baseline = ifelse(row_number() == 1 & (SBP >= 140 | DBP >= 90), 1, 0))
+#Extract IDs with hyp_at_baseline == 1
+ID_ARIC_hyp_at_baseline <- ARIC_workdf %>%
+  filter(hyp_at_baseline == 1) %>%
+  select(ID_FINAL) %>%
+  unique()
+ID_ARIC_hyp_at_baseline = as.vector(unlist(ID_ARIC_hyp_at_baseline))
+
+
+
+# Update ARIC
+ARIC_workdf = ARIC_workdf[ARIC_workdf$ID_FINAL %in% ID_ARIC_hyp_at_baseline,]
+ARIC_workdf_wide = ARIC_workdf_wide[ARIC_workdf_wide$ID_FINAL %in% ID_ARIC_hyp_at_baseline,]
+
+
+
+
+
+#------------------------------L0 matrix in long format-------------------
+
+L0_df_long = data.frame(ID_FINAL = ARIC_workdf$ID_FINAL, 
+                        intercept = rep(1,length(ARIC_workdf$ID_FINAL)),
+                        SEX = ARIC_workdf$SEX,    # BINARY
+                        RACE = ARIC_workdf$RACE,  # BINARY
+                        EDU = ARIC_workdf$EDU,    # BINARY
+                        SMOKE_STAUS_BIN = ARIC_workdf$SMOKE_STATUS_BIN, # this is longitudinal  # BINARY
+                        AGE = ARIC_workdf$AGE, # this is longitudinal    #CONTINUOUS
+                        BMI = ARIC_workdf$BMI, # this is longitudinal    #CONTINUOUS
+                        GLUCOSE = ARIC_workdf$GLUCOSE, # this is longitudinal  #CONTINUOUS
+                        TOT_HDL_CHL_RATIO_base = ARIC_workdf$TOT_HDL_CHL_RATIO) # this is longitudinal   #CONTINUOUS
+
+head(L0_df_long)
+
+
+#------------------------------L0 matrix in wide format-------------------
+
+L0_df_wide = data.frame(ID_FINAL = ARIC_workdf_wide$ID_FINAL, 
+                        intercept = rep(1,length(ARIC_workdf_wide$ID_FINAL)), 
+                        SEX = ARIC_workdf_wide$SEX,             # BINARY
+                        RACE = ARIC_workdf_wide$RACE,           # BINARY
+                        EDU = ARIC_workdf_wide$EDU,             # BINARY
+                        SMOKE_STAUS_BIN = ARIC_workdf_wide$SMOKE_STATUS_BIN_1, # BINARY
+                        AGE = ARIC_workdf_wide$AGE_1,           # CONTINUOUS
+                        BMI = ARIC_workdf_wide$BMI_1,           # CONTINUOUS
+                        GLUCOSE = ARIC_workdf_wide$GLUCOSE_1,   # CONTINUOUS
+                        TOT_HDL_CHL_RATIO_base =
+                          ARIC_workdf_wide$TOT_HDL_CHL_RATIO_1  # CONTINUOUS
+                        ) 
+
+head(L0_df_wide)
+
+
+
+
+
+#------------------------------Upadate all datasets by removing some duplicated rows with NAs-------------------
+
+
+
+
+
+final_input_ID = na.omit(L0_df_wide)$ID_FINAL
+
+message("The sample size for the analysis is: ", length(final_input_ID), ".\n")
+
+
+# Update baseline covariates
+L0_df_wide = na.omit(L0_df_wide)[,2:ncol(L0_df_wide)]     # removing ID column from input vector
+L0_df_long = L0_df_long[L0_df_long$ID_FINAL %in% final_input_ID,]
+L0_df_long = L0_df_long[,2:ncol(L0_df_long)]              # removing ID column from input vector
+
+
+# Update ARIC
+ARIC_workdf = ARIC_workdf[ARIC_workdf$ID_FINAL %in% final_input_ID,]
+ARIC_workdf_wide = ARIC_workdf_wide[ARIC_workdf_wide$ID_FINAL %in% final_input_ID,]
+
+
+
+
+#------------------------------Survival data long format-------------------
+survival_df = data.frame(T_i = ARIC_workdf$T_i, 
+                         delta_i = ARIC_workdf$delta)
+
+head(survival_df)
+
+
+
+#------------------------------Survival data long format-------------------
+survival_df_wide = data.frame(T_i = ARIC_workdf_wide$T_i, 
+                              delta_i = ARIC_workdf_wide$delta)
+
+head(survival_df_wide)
+
+
+#------------------------------Longitudinal data long format-------------------
+longitudinal_df = data.frame(Z = ARIC_workdf$RXHYP, 
+                             L = ARIC_workdf$SMOKE_STATUS_BIN, 
+                             M = ARIC_workdf$MeanBP)
+
+head(longitudinal_df)
+
+timepoints = ARIC_workdf$AGE
+
+message("First six timepoints (Ages in a long format): \n")
+
+head(timepoints)
+
+
+
+
+
+
+#------------------------------Longitudinal data wide format-------------------
+longitudinal_df_wide = data.frame(Z_1 = ARIC_workdf_wide$RXHYP_1,
+                                  Z_2 = ARIC_workdf_wide$RXHYP_2,
+                                  Z_3 = ARIC_workdf_wide$RXHYP_3,
+                                  Z_4 = ARIC_workdf_wide$RXHYP_4,
+                                  Z_5 = ARIC_workdf_wide$RXHYP_5,
+                                  L_1 = ARIC_workdf_wide$SMOKE_STATUS_BIN_1,
+                                  L_2 = ARIC_workdf_wide$SMOKE_STATUS_BIN_2,
+                                  L_3 = ARIC_workdf_wide$SMOKE_STATUS_BIN_3,
+                                  L_4 = ARIC_workdf_wide$SMOKE_STATUS_BIN_4,
+                                  L_5 = ARIC_workdf_wide$SMOKE_STATUS_BIN_5,
+                                  M_1 = ARIC_workdf_wide$MeanBP_1,
+                                  M_2 = ARIC_workdf_wide$MeanBP_2,
+                                  M_3 = ARIC_workdf_wide$MeanBP_3,
+                                  M_4 = ARIC_workdf_wide$MeanBP_4,
+                                  M_5 = ARIC_workdf_wide$MeanBP_5)
+
+head(longitudinal_df_wide)
+
+
+
+
+
+Ti_reg_design_mat = L0_df_wide[-1]   # L0_df_wide without intercept for the Cox model
+
+
+
+```
+
+
+
+## Thin plate splines
+
+```{r}
+
+##################################################################################
+########################### Thin Plate Splines ###################################
+
+num_subj = length(unique(ARIC_workdf$ID_FINAL))
+num_data_points = nrow(ARIC_workdf)
+
+get_thinPlateSplines_basis = function(knots_vec,                                # common spline knots for everyone
+                                      timepoints_vec                            # individual specific visit times/ages
+){
+  Omega = (abs(outer(knots_vec, knots_vec,"-")))^3                            # D*D matrix where (f,g)th element is |q_f - q_g|^3
+  svd.Omega_all = svd(Omega)                                                  # svd decomposition of Omega
+  sqrt.Omega_all = t(svd.Omega_all$v %*% (t(svd.Omega_all$u)) * sqrt(svd.Omega_all$d))
+  
+  B_iD = (abs(outer(timepoints_vec, knots_vec,"-")))^3          # need to pass timepoints for each individual separately to get n_i * D matrix
+  
+  B_i = t(solve(sqrt.Omega_all, t(B_iD)))
+  
+  return(B_i)
+  
+}
+
+
+
+
+
+knots = c(40, 45, 50, 55, 60, 65, 70, 75, 80, 85)
+age_landmarks_list =  split(ARIC_workdf$AGE, ARIC_workdf$ID_FINAL)          # Split the dataframe by ID and extract the age landmark values into a list
+Bi_list = lapply(age_landmarks_list, get_thinPlateSplines_basis, knots_vec = knots) # Each element of the list is B_i matrix for subject i
+head(Bi_list)
+
+
+
+
+#  Calculate the number of rows in each matrix in Bi_list
+age_landmarks_per_subj_vec = as.numeric(sapply(Bi_list, function(mat) nrow(mat)))
+head(age_landmarks_per_subj_vec)
+
+# Stack all matrices in Bi_list row-wise
+Bi_stacked_matrix = do.call(rbind, Bi_list)
+head(Bi_stacked_matrix)
+
+# Create subject-specific longitudinal data arrays
+# These will be used in the model to avoid dynamic indexing issues
+max_time_points <- max(age_landmarks_per_subj_vec)
+M_i_array <- matrix(NA, nrow = num_subj, ncol = max_time_points)
+L_i_array <- matrix(NA, nrow = num_subj, ncol = max_time_points)
+Z_i_array <- matrix(NA, nrow = num_subj, ncol = max_time_points)
+
+# Fill the arrays using the position indices
+pos_vec <- c(1, cumsum(age_landmarks_per_subj_vec) + 1)
+pos_vec <- pos_vec[-length(pos_vec)]
+
+for (i in 1:num_subj) {
+  n_time_i <- age_landmarks_per_subj_vec[i]
+  start_idx <- pos_vec[i]
+  end_idx <- start_idx + n_time_i - 1
+  
+  M_i_array[i, 1:n_time_i] <- longitudinal_df$M[start_idx:end_idx]
+  L_i_array[i, 1:n_time_i] <- longitudinal_df$L[start_idx:end_idx]
+  Z_i_array[i, 1:n_time_i] <- longitudinal_df$Z[start_idx:end_idx]
+}
+
+num_eta_covariates = length(knots)
+
+
+
+```
+
+
+
+# Data components for the Cox PH Model Poisson trick
+
+
+```{r}
+
+##################################################################################
+############Data components for the Cox PH Model Poisson trick ###################
+
+# Partition of B disjoint intervals
+B = 20                                   # number of disjoint intervals
+v_B = max(max(survival_df_wide$T_i, na.rm = TRUE), max(knots)) +2  
+v_0 = min(min(survival_df_wide$T_i, na.rm = TRUE), min(knots)) -2  
+v_b = seq(v_0, v_B, length.out = B+1)       # age partition into B disjoint intervals (need B+1 for B intervals)
+v_b_diff_vec = diff(v_b)
+
+# Define N[i,b]
+N_ib = matrix(0, nrow = num_subj, ncol = B)                # matrix of size n by B
+interval_indices = findInterval(survival_df_wide$T_i, v_b)
+
+for (i in 1:num_subj) {
+  if (survival_df_wide$delta_i[i] == 1 && interval_indices[i] <= B) {
+    N_ib[i, interval_indices[i]] = 1
+  }
+}
+
+# Convert the matrix to a dataframe
+N_ib = as.data.frame(N_ib)             # dataframe of dim n by B
+head(N_ib)
+
+
+
+
+# Define H[i,b]
+H_ib =  matrix(0, nrow = num_subj, ncol = B)                # matrix of size n by B
+interval_diffs = diff(v_b)
+
+for (b in 1:B) {
+  H_ib[, b] = ifelse(survival_df_wide$T_i > v_b[b + 1],
+                     interval_diffs[b],
+                     ifelse(survival_df_wide$T_i >= v_b[b] & 
+                              survival_df_wide$T_i < v_b[b + 1],
+                            survival_df_wide$T_i - v_b[b],
+                            0))
+}
+
+# Convert the matrix to a dataframe
+H_ib =  as.data.frame(H_ib)
+head(H_ib)
+
+
+```
+
+
+
+
+## Data dependent prior centering and scaling
+
+```{r}
+
+##################################################################################
+###### Fit simple linear regression to center the base distribution parameters ###
+
+
+#-----------------------------Fit Cox Model for survival outcome---------------
+
+library("survival")
+library("survminer")
+
+
+fit_CoxPH_model = function(surv_outcome_df_wide, all_Covs_df_wide){
+  num_subjects = nrow(all_Covs_df_wide)
+  fit_CoxPH = coxph(Surv(surv_outcome_df_wide$T_i, surv_outcome_df_wide$delta_i)
+                    ~., data = all_Covs_df_wide)
+  mu_beta = as.numeric(coef(fit_CoxPH))
+  
+  sig_sq_beta = as.numeric(diag(vcov(fit_CoxPH)))
+  sig_sq_beta = (num_subjects/5)* sig_sq_beta
+  
+  return_list = list(Coeff = mu_beta, Sig_sq_coeff = sig_sq_beta)
+  return(return_list)
+  
+  
+}
+
+
+
+
+fit_linear_reg = function(output_vec_long, 
+                          L0_data_long,
+                          Bi_stacked_mat,
+                          num_subjects){
+  
+  num_theta_covariates = ncol(L0_data_long)        # number of L0s +1 (intercept)
+  design_mat = cbind(L0_data_long[, 2:num_theta_covariates],Bi_stacked_mat)
+  lin_ref_fit = lm(output_vec_long ~ ., data = design_mat)
+  # Maximum likelihood estimates (MLEs) 
+  mu_theta = as.numeric(coef(lin_ref_fit)[1:num_theta_covariates])
+  mu_eta = as.numeric(coef(lin_ref_fit)[-(1:num_theta_covariates)])
+  # Asymptotic variances 
+  sig_sq_theta = (num_subjects/5)* (as.numeric(diag(vcov(lin_ref_fit)))[1:num_theta_covariates])
+  sig_sq_eta =  (num_subjects/5)* (as.numeric(diag(vcov(lin_ref_fit)))[-(1:num_theta_covariates)])
+  
+  # sigma_hat Y ~ L0
+  sigma_sq_hat =  (summary(lin_ref_fit)$sigma)^2
+  return_list = list(Coeff_theta = mu_theta, Sig_sq_coeff_theta = sig_sq_theta,
+                     Coeff_eta = mu_eta, Sig_sq_coeff_eta = sig_sq_eta,
+                     Sigma_sq_hat = sigma_sq_hat)
+  return(return_list)
+}
+
+
+
+
+
+
+fit_logistic_reg = function(output_vec_long, 
+                            L0_data_long,
+                            Bi_stacked_mat,
+                            num_subjects){
+  
+  num_theta_covariates = ncol(L0_data_long)        # number of L0s +1 (intercept)
+  design_mat = cbind(L0_data_long[, 2:num_theta_covariates],Bi_stacked_mat)
+  logistic_ref_fit = glm(output_vec_long ~ ., data = design_mat,
+                         family = binomial(link = "probit"))
+  # Maximum likelihood estimates (MLEs) 
+  mu_theta = as.numeric(coef(logistic_ref_fit)[1:num_theta_covariates])
+  mu_eta = as.numeric(coef(logistic_ref_fit)[-(1:num_theta_covariates)])
+  # Asymptotic variances 
+  sig_sq_theta = (num_subjects/5)* (as.numeric(diag(vcov(logistic_ref_fit)))
+                                    [1:num_theta_covariates])
+  sig_sq_eta =  (num_subjects/5)* (as.numeric(diag(vcov(logistic_ref_fit)))
+                                   [-(1:num_theta_covariates)])
+  
+  
+  return_list = list(Coeff_theta = mu_theta, Sig_sq_coeff_theta = sig_sq_theta,
+                     Coeff_eta = mu_eta, Sig_sq_coeff_eta = sig_sq_eta)
+  return(return_list)
+}
+
+
+
+
+
+
+
+
+# Fit Cox PH T_i ~ L0
+#-------------------------------------------------------------------------------------------------------------
+#coxPH_TivL0 = fit_CoxPH_model(survival_df_wide, L0_df_wide)
+
+
+coxPH_TivAllCovs = fit_CoxPH_model(survival_df_wide, Ti_reg_design_mat)
+
+
+
+
+# Fit multiple linear regression M_t ~ L0
+#-------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+lin_reg_MvL0 = fit_linear_reg(longitudinal_df$M, L0_df_long, Bi_stacked_matrix, num_subj)
+
+
+
+longitudinal_data_wide_Mt = data.frame(Mt_1 = longitudinal_df_wide$M_1,
+                                       Mt_2 = longitudinal_df_wide$M_2,
+                                       Mt_3 = longitudinal_df_wide$M_3,
+                                       Mt_4 = longitudinal_df_wide$M_4,
+                                       Mt_5 = longitudinal_df_wide$M_5)
+
+
+head(longitudinal_data_wide_Mt)
+
+
+
+
+# Fit logistic regression L_t ~ L0
+#-------------------------------------------------------------------------------------------------------------
+logistic_reg_LvL0 = fit_logistic_reg(longitudinal_df$L, L0_df_long, Bi_stacked_matrix, num_subj)
+
+
+
+
+longitudinal_data_wide_Lt = data.frame(Lt_1 = longitudinal_df_wide$L_1,
+                                       Lt_2 = longitudinal_df_wide$L_2,
+                                       Lt_3 = longitudinal_df_wide$L_3,
+                                       Lt_4 = longitudinal_df_wide$L_4,
+                                       Lt_5 = longitudinal_df_wide$L_5)
+
+
+head(longitudinal_data_wide_Lt)
+
+
+# Fit logistic regression Z_t ~ L0
+#-------------------------------------------------------------------------------------------------------------
+logistic_reg_ZvL0 = fit_logistic_reg(longitudinal_df$Z, L0_df_long, Bi_stacked_matrix, num_subj)
+
+
+longitudinal_data_wide_Zt = data.frame(Zt_1 = longitudinal_df_wide$Z_1,
+                                       Zt_2 = longitudinal_df_wide$Z_2,
+                                       Zt_3 = longitudinal_df_wide$Z_3,
+                                       Zt_4 = longitudinal_df_wide$Z_4,
+                                       Zt_5 = longitudinal_df_wide$Z_5)
+
+
+head(longitudinal_data_wide_Zt)
+
+
+
+
+# vector of size num_beta_T 
+coxPH_coeff_Ti = unlist(coxPH_TivAllCovs[1])
+coxPH_sig_sq_Ti = unlist(coxPH_TivAllCovs[2])
+
+
+# pass as data to center coefficients for Mt
+mle_coeff_theta_Mt =  as.numeric(unlist(lin_reg_MvL0[1]))
+
+mle_sig_sq_theta_Mt = as.numeric(unlist(lin_reg_MvL0[2]))
+
+mle_coeff_eta_Mt =  as.numeric(unlist(lin_reg_MvL0[3]))
+
+mle_sig_sq_eta_Mt = as.numeric(unlist(lin_reg_MvL0[4]))
+
+sigma_sq_hat_Mt = as.numeric(unlist(lin_reg_MvL0[5]))
+
+
+
+# pass as data to center coefficients for Lt
+mle_coeff_theta_Lt =  as.numeric(unlist(logistic_reg_LvL0[1]))
+
+mle_sig_sq_theta_Lt = as.numeric(unlist(logistic_reg_LvL0[2]))
+
+mle_coeff_eta_Lt =  as.numeric(unlist(logistic_reg_LvL0[3]))
+
+mle_sig_sq_eta_Lt = as.numeric(unlist(logistic_reg_LvL0[4]))
+
+
+
+
+# pass as data to center coefficients for Zt
+mle_coeff_theta_Zt =  as.numeric(unlist(logistic_reg_ZvL0[1]))
+
+mle_sig_sq_theta_Zt = as.numeric(unlist(logistic_reg_ZvL0[2]))
+
+mle_coeff_eta_Zt =  as.numeric(unlist(logistic_reg_ZvL0[3]))
+
+mle_sig_sq_eta_Zt = as.numeric(unlist(logistic_reg_ZvL0[4]))
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#-------------------------------------------------------------------------------------------------------------
+#-------------------------------------------------------------------------------------------------------------
+num_Bin_L0 = 4
+num_Cont_L0 = 4
+
+# sample frequency of each Binary column of L0_df_wide
+pr_theta_Bin_L0 = colMeans(L0_df_wide[,2:(num_Bin_L0+1)], na.rm = TRUE)
+# sample means of each Continuous column of L0_df_wide
+mu_theta_L0 = as.numeric(colMeans(L0_df_wide[,(1+num_Bin_L0+1):ncol(L0_df_wide)], na.rm = TRUE))
+# sample variances of each Continuous column of L0_df_wide
+sig_sq_theta_L0 = as.numeric(apply(L0_df_wide[,(1+num_Bin_L0+1):ncol(L0_df_wide)],2, var, na.rm = TRUE))
+
+
+```
+
+
+
+## Pre-compute spline basis for age grid (for G-computation)
+
+```{r}
+# Pre-compute spline basis for each age in the age grid
+# This will be used in G-computation to properly evaluate spline contributions
+
+compute_age_grid_spline_basis = function(age_grid, knots_vec) {
+  # Returns a list where each element is the spline basis vector for that age
+  lapply(age_grid, function(age) {
+    as.vector(get_thinPlateSplines_basis(knots_vec = knots_vec,
+                                         timepoints_vec = age))
+  })
+}
+
+```
+
+
+
+
+## Load the Nimble parameter samples as a dataframe
+
+```{r}
+
+num_iters = 1000; num_chains = 4
+n_rows = num_iters/num_chains
+
+# save parameter samples as a list of 4 matrices: chain1, chain2, chain3, chain4
+parameter_samples_edp_long_saved <- readRDS("posterior_samples_EDPM_HypAtBasePopn_N10M4.RDS")
+
+
+#lengths(parameter_samples_edp_long_saved)
+
+
+
+#################################################################################
+############## Uncomment and run the following if four chains ###################
+#################################################################################
+
+# # Names of the chains in the list
+chain_names <- names(parameter_samples_edp_long_saved)
+
+# Add a chain column to each matrix before combining
+labeled_list <- Map(function(df, name) {
+  df <- as.data.frame(df)
+  df$chain <- name
+  return(df)
+}, parameter_samples_edp_long_saved, chain_names)
+
+# Combine into one dataframe
+posterior_samples_long <- do.call(rbind, labeled_list)
+
+
+
+#################################################################################
+########### Uncomment and run the following if one chain only ###################
+#################################################################################
+
+#posterior_samples_long = as.data.frame(parameter_samples_edp_long_saved)
+
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## Functions to implement G-computation
+
+
+```{r, echo=FALSE}
+
+########################################################################################
+######............. LOG-SPACE ...............########
+########################################################################################
+#
+# These functions implement the log-sum-exp trick to avoid numerical underflow
+# when multiplying many density values together. Instead of:
+#   density_product = prod(f_1, f_2, ..., f_n)  --> underflows to 0
+# We use:
+#   log_density_sum = sum(log(f_1), log(f_2), ..., log(f_n))  --> stable
+#
+# When we need normalized weights, we use log-sum-exp:
+#   w_r = exp(log_f_r) / sum_r' exp(log_f_r')
+#       = exp(log_f_r - max_r) / sum_r' exp(log_f_r' - max_r)  --> stable
+########################################################################################
+
+#' Compute log-sum-exp for numerical stability
+#' @param log_x Vector of log values
+#' @return log(sum(exp(log_x))) computed in a numerically stable way
+log_sum_exp = function(log_x) {
+  # Handle edge cases
+  if(length(log_x) == 0) return(-Inf)
+  if(all(is.infinite(log_x) & log_x < 0)) return(-Inf)  # All -Inf
+
+  max_log_x = max(log_x[is.finite(log_x)])
+
+  # Subtract max, exponentiate, sum, then add back max in log space
+  return(max_log_x + log(sum(exp(log_x - max_log_x))))
+}
+
+#' Compute log-sum-exp row-wise for a matrix
+#' @param log_mat Matrix of log values (rows = samples, cols = components)
+#' @return Vector of log(rowSums(exp(log_mat))) computed stably
+log_sum_exp_rows = function(log_mat) {
+  apply(log_mat, 1, log_sum_exp)
+}
+
+#' Compute normalized weights from log-densities using log-sum-exp trick
+#' @param log_density_mat Matrix of log-densities (rows = MC samples, cols = N*M components)
+#' @param log_prior_weights Vector of log prior weights for each component (length N*M)
+#' @return Matrix of normalized weights (rows = MC samples, cols = N*M)
+compute_weights_from_log_density = function(log_density_mat, log_prior_weights) {
+  # log_numerator[i,r] = log_density_mat[i,r] + log_prior_weights[r]
+  log_numerator = sweep(log_density_mat, 2, log_prior_weights, FUN = "+")
+
+  # log_denominator[i] = log(sum_r exp(log_numerator[i,r]))
+  log_denominator = log_sum_exp_rows(log_numerator)
+
+  # weights[i,r] = exp(log_numerator[i,r] - log_denominator[i])
+  weights = exp(sweep(log_numerator, 1, log_denominator, FUN = "-"))
+
+  # Handle any remaining numerical issues
+  # If a row has all -Inf log densities, assign equal weights
+  bad_rows = !is.finite(log_denominator)
+  if(any(bad_rows)) {
+    weights[bad_rows, ] = 1 / ncol(weights)
+  }
+
+  # Ensure no NaN/NA
+  weights[is.na(weights) | is.nan(weights)] = 1 / ncol(weights)
+
+  return(weights)
+}
+
+#' Safe log function that handles zeros
+#' @param x Numeric vector or matrix
+#' @param min_val Minimum value to replace zeros with (default: 1e-300)
+#' @return log(x) with zeros replaced by log(min_val)
+safe_log = function(x, min_val = 1e-300) {
+  x[x <= 0] = min_val
+  return(log(x))
+}
+
+########################################################################################
+
+
+# returns matrix of dimensions num_MC_samples by 2
+compute_EDPM_cluster_component_number = function(
+                         BNPModels_df,
+                         num_MC_samples,# number of MC samples to be generated
+                         N,
+                         M,
+                         it   # an integer from 1:Q (number of post iterations)
+                         ){
+  #get the col num of all cols whose name begin with ksi_r                       
+  ksi_r_col_num = grep("^ksi_r\\[\\d+\\]$", colnames(BNPModels_df))
+  #get the elements of all cols whose name begin with ksi_r for this iter
+  ksi_r_vec = as.numeric(BNPModels_df[it, ksi_r_col_num]) # outer comp prob vec of length N
+  outer_comp_vec = sample(x = 1:N, size = num_MC_samples,
+                           replace = TRUE, prob = ksi_r_vec)
+   
+   # matrix of dimension M by num_MC_samples: a column for each MC sample
+   ksi_sr_col_name = sapply(outer_comp_vec, function(outer_comp) {
+   paste0("ksi_sr[", outer_comp, ", ", 1:M, "]")  # Column names for ksi_sr[outer_comp,1] to ksi_sr[outer_comp,M]
+})
+  
+   # matrix of dimension M by num_MC_samples: a column for each MC sample
+   ksi_sr_mat_iter = apply(ksi_sr_col_name, c(1,2),
+                            function(col_name){BNPModels_df[[col_name]][it]})  
+   # vector of length num_MC_samples  
+    inner_comp_vec = apply(ksi_sr_mat_iter, 2, 
+                           function(ksi_sr){sample(x = c(1:M),size =1, 
+                                                         replace = TRUE,
+                                                         prob = ksi_sr)})
+
+    return_df = data.frame(outer_cluster = outer_comp_vec, inner_cluster = inner_comp_vec)
+    return(return_df)
+}
+
+
+ 
+
+
+sample_L0_bin_single = function(MCdensity= NULL,
+                         BNPModels_df,
+                         EDPM_cluster_component_number_df,   # df of dim num_MC_samples times 2
+                         num_MC_samples,                     # number of MC samples to be generated
+                         N,
+                         M,
+                         it                                  # an integer from 1:Q (number of post iterations)
+                         ){
+  
+  
+  
+  
+   
+  #get the col num of all cols whose name begin with ksi_r                       
+  ksi_r_col_num = grep("^ksi_r\\[\\d+\\]$", colnames(BNPModels_df))
+  #get the elements of all cols whose name begin with ksi_r for this iter
+  ksi_r_vec = as.numeric(BNPModels_df[it, ksi_r_col_num]) # outer comp prob vec of length N
+  
+  # matrix of dimension M by num_MC_samples: a column for each MC sample
+   ksi_sr_col_name = sapply(1:N, function(outer_comp) {
+   paste0("ksi_sr[", outer_comp, ", ", 1:M, "]")  # Column names for ksi_sr[outer_comp,1] to ksi_sr[outer_comp,M]
+})
+  
+   # matrix of dimension M by N: a column for each outer cluster
+   ksi_sr_mat = apply(ksi_sr_col_name, c(1,2),
+                            function(col_name){BNPModels_df[[col_name]][it]}) 
+  
+
+   
+   pr_Bin_L0_colnames_ordered = unlist(
+      lapply(1:N, function(i) paste0("pr_Bin_L0i[", i, ", ", 1:M,", ", 1,  "]"))
+   )
+  
+   pr_Bin_L0_colnames = pr_Bin_L0_colnames_ordered[pr_Bin_L0_colnames_ordered %in%
+                                                   colnames(BNPModels_df)]
+   #vector of size N*M
+   pr_Bin_L0_vec_all_clusters = as.numeric(sapply(pr_Bin_L0_colnames, 
+                                        function(col_name) BNPModels_df[[col_name]][it]))
+   
+   
+   
+  
+  # Treat the nested finite mixture model as a single-level mixture model with N*M components and compute component probs
+  total_component_prob = c()  #vector of size N*M
+  for(i in 1:N){
+    total_component_prob = c(total_component_prob, (ksi_r_vec[i] * as.numeric(ksi_sr_mat[,i])))
+  }
+  
+  
+  if (is.null(MCdensity)) {
+  # Extract coefficients for the specific iteration: vector of length num_MCsamples
+  param_coeff_pr_Bin_L0_vec = as.numeric(apply(EDPM_cluster_component_number_df,1,
+      function(x){BNPModels_df[[paste0("pr_Bin_L0i[", x[1], ", ", x[2],", ", 1,  "]")]][it]}))
+  }else{
+    ### Sample component numbers (one for each MC sample) based on the total number of clusters (N*M)
+    ## Compute weights/new mixture probabilities
+    weights_num = sweep(MCdensity, 2, total_component_prob, `*`)
+    weights_denom=  rowSums(weights_num)
+    zero_rows = weights_denom == 0
+    weights = weights_num/weights_denom
+    # Handle rows where weights_denom was zero
+    weights[zero_rows, ] = 1 / ncol(weights)  # Assign equal weights across columns
+    component_vec =  apply(weights, 1, function(probabilities) {
+      sample(c(1:(N*M)), size = 1, prob = probabilities)
+    })
+    #print(component_vec)
+    param_coeff_pr_Bin_L0_vec = pr_Bin_L0_vec_all_clusters[component_vec]
+    #print(param_coeff_pr_Bin_L0_vec)
+  }
+  
+  
+  # Sample the binary outcome from a Bernoulli distribution
+  random_samples =  rbinom(num_MC_samples, 1, param_coeff_pr_Bin_L0_vec)
+   
+   
+  
+  
+ 
+  density_dataframe = as.data.frame(sapply(pr_Bin_L0_vec_all_clusters, function(p) {
+                                   dbinom(random_samples, size = 1, prob = p)
+                       }))
+  
+ 
+  
+     return_list = list(
+       samples =random_samples,
+       density_df = density_dataframe
+     )
+  
+  #return_df = data.frame(samples =random_samples, density =  density_values)
+  
+  return(return_list)
+
+}
+
+
+
+
+
+sample_L0_bin_multiple = function(MCdensity,
+                         BNPModels_df,
+                         EDPM_cluster_component_number_df,   # df of dim num_MC_samples times 2
+                         num_MC_samples,                     # number of MC samples to be generated
+                         N,
+                         M,
+                         L0_bin_number,
+                         it                                  # an integer from 1:Q (number of post iterations)
+                         ){
+  
+  
+  
+  
+   
+  #get the col num of all cols whose name begin with ksi_r                       
+  ksi_r_col_num = grep("^ksi_r\\[\\d+\\]$", colnames(BNPModels_df))
+  #get the elements of all cols whose name begin with ksi_r for this iter
+  ksi_r_vec = as.numeric(BNPModels_df[it, ksi_r_col_num]) # outer comp prob vec of length N
+  
+  # matrix of dimension M by num_MC_samples: a column for each MC sample
+   ksi_sr_col_name = sapply(1:N, function(outer_comp) {
+   paste0("ksi_sr[", outer_comp, ", ", 1:M, "]")  # Column names for ksi_sr[outer_comp,1] to ksi_sr[outer_comp,M]
+})
+  
+   # matrix of dimension M by N: a column for each outer cluster
+   ksi_sr_mat = apply(ksi_sr_col_name, c(1,2),
+                            function(col_name){BNPModels_df[[col_name]][it]}) 
+  
+   
+   pr_Bin_L0_colnames_ordered = unlist(
+      lapply(1:N, function(i) paste0("pr_Bin_L0i[", i, ", ", 1:M,", ", L0_bin_number, "]"))
+   )
+   
+   
+   
+  
+   pr_Bin_L0_colnames = pr_Bin_L0_colnames_ordered[pr_Bin_L0_colnames_ordered %in%
+                                                   colnames(BNPModels_df)]
+   #vector of size N*M
+   pr_Bin_L0_vec_all_clusters = as.numeric(sapply(pr_Bin_L0_colnames, 
+                                        function(col_name) BNPModels_df[[col_name]][it]))
+   
+   
+   #print(pr_Bin_L0_vec_all_clusters)
+  
+  # Treat the nested finite mixture model as a single-level mixture model with N*M components and compute component probs
+  total_component_prob = c()  #vector of size N*M
+  for(i in 1:N){
+    total_component_prob = c(total_component_prob, (ksi_r_vec[i] * as.numeric(ksi_sr_mat[,i])))
+  }
+  
+  
+  if (L0_bin_number == 1) {
+  # Extract coefficients for the specific iteration: vector of length num_MCsamples
+  param_coeff_pr_Bin_L0_vec = as.numeric(apply(EDPM_cluster_component_number_df,1,
+      function(x){
+        BNPModels_df[[paste0("pr_Bin_L0i[", x[1], ", ", x[2],", ", 1, "]")]][it]}))
+  }else{
+    ### Sample component numbers (one for each MC sample) based on the total number of clusters (N*M)
+    ## Compute weights/new mixture probabilities
+    weights_num = sweep(MCdensity, 2, total_component_prob, `*`)
+    weights_denom=  rowSums(weights_num)
+    zero_rows = weights_denom == 0
+    weights = weights_num/weights_denom
+    # Handle rows where weights_denom was zero
+    weights[zero_rows, ] = 1 / ncol(weights)  # Assign equal weights across columns
+    component_vec =  apply(weights, 1, function(probabilities) {
+      sample(c(1:(N*M)), size = 1, prob = probabilities)
+    })
+    
+    param_coeff_pr_Bin_L0_vec = pr_Bin_L0_vec_all_clusters[component_vec]
+    
+  }
+  
+  
+  # Sample the binary outcome from a Bernoulli distribution
+  random_samples =  rbinom(num_MC_samples, 1, param_coeff_pr_Bin_L0_vec)
+   
+   
+  
+  
+ 
+ density_dataframe = as.data.frame(sapply(pr_Bin_L0_vec_all_clusters, function(p) {
+                                   dbinom(random_samples, size = 1, prob = p)
+                       }))
+  
+ 
+  
+     return_list = list(
+       samples =random_samples,
+       density_df = density_dataframe
+     )
+  
+  
+  return(return_list)
+
+}
+
+
+
+
+
+sample_L0_cont_single = function(MCdensity= NULL,
+                         BNPModels_df,
+                         EDPM_cluster_component_number_df,   # df of dim num_MC_samples times 2
+                         num_MC_samples,                     # number of MC samples to be generated
+                         N,
+                         M,
+                         number_of_L0_bin,
+                         it                                  # an integer from 1:Q (number of post iterations)
+){
+  
+  
+  
+  
+  #get the col num of all cols whose name begin with ksi_r                       
+  ksi_r_col_num = grep("^ksi_r\\[\\d+\\]$", colnames(BNPModels_df))
+  #get the elements of all cols whose name begin with ksi_r for this iter
+  ksi_r_vec = as.numeric(BNPModels_df[it, ksi_r_col_num]) # outer comp prob vec of length N
+  
+  # matrix of dimension M by num_MC_samples: a column for each MC sample
+   ksi_sr_col_name = sapply(1:N, function(outer_comp) {
+   paste0("ksi_sr[", outer_comp, ", ", 1:M, "]")  # Column names for ksi_sr[outer_comp,1] to ksi_sr[outer_comp,M]
+})
+  
+   # matrix of dimension M by N: a column for each outer cluster
+   ksi_sr_mat = apply(ksi_sr_col_name, c(1,2),
+                            function(col_name){BNPModels_df[[col_name]][it]}) 
+  
+
+   mu_Cont_L0_colnames_ordered = unlist(
+      lapply(1:N, function(i) paste0("mu_Cont_L0i[", i, ", ", 1:M,", ", 1, "]"))
+   )
+  
+   mu_Cont_L0_colnames = mu_Cont_L0_colnames_ordered[mu_Cont_L0_colnames_ordered %in%
+                                                   colnames(BNPModels_df)]
+   #vector of size N*M
+   mu_Cont_L0_vec_all_clusters = as.numeric(sapply(mu_Cont_L0_colnames, 
+                                        function(col_name) BNPModels_df[[col_name]][it]))
+ 
+   sigma_sq_Cont_L0_colnames_ordered = unlist(
+    lapply(1:N, function(i) paste0("sigma_sq_Cont_L0i[", i, ", ", 1:M,", ", 1, "]"))
+   )
+  
+   sigma_sq_Cont_L0_colnames =  sigma_sq_Cont_L0_colnames_ordered[
+                                    sigma_sq_Cont_L0_colnames_ordered %in%
+                                                   colnames(BNPModels_df)]
+   #vector of size N*M
+   sigma_sq_Cont_L0_vec_all_clusters = as.numeric(sapply(sigma_sq_Cont_L0_colnames, 
+                                        function(col_name) BNPModels_df[[col_name]][it]))
+  
+   
+  
+  # treat the nested finite mixture model as a single-level mixture model with N*M  components and compute component probs
+  total_component_prob = c()  #vector of size N*M
+  for(i in 1:N){
+    total_component_prob = c(total_component_prob, (ksi_r_vec[i] *
+                                                      as.numeric(ksi_sr_mat[,i])))
+  }
+  
+  
+  if (number_of_L0_bin ==0) {
+  # Extract coefficients for the specific iteration: vectors of length num_MCsamples
+  param_coeff_mean_vec = as.numeric(apply(EDPM_cluster_component_number_df,1,
+      function(x){BNPModels_df[[paste0("mu_Cont_L0i[", x[1], ", ", x[2],", ", 1, "]")]][it]}))
+  
+  param_coeff_var_vec = as.numeric(apply(EDPM_cluster_component_number_df,1,
+      function(x){BNPModels_df[[paste0("sigma_sq_Cont_L0i[", x[1], ", ", x[2],", ", 1, "]")]][it]}))
+  
+  }else{
+    ### Sample component numbers (one for each MC sample) based on the total number of clusters (N*M)
+    ## Compute weights/new mixture probabilities
+    weights_num = sweep(MCdensity, 2, total_component_prob, `*`)
+    weights_denom=  rowSums(weights_num)
+    zero_rows = weights_denom == 0
+    weights = weights_num/weights_denom
+    # Handle rows where weights_denom was zero
+    weights[zero_rows, ] = 1 / ncol(weights)  # Assign equal weights across columns
+    component_vec =  apply(weights, 1, function(probabilities) {
+      sample(c(1:(N*M)), size = 1, prob = probabilities)
+    })
+    param_coeff_mean_vec = mu_Cont_L0_vec_all_clusters[component_vec]
+    #print(param_coeff_mean_vec)
+    param_coeff_var_vec = sigma_sq_Cont_L0_vec_all_clusters[component_vec]
+    #print(param_coeff_var_vec)
+  }
+  
+  
+  # Sample the continuous outcome from a Normal distribution
+  random_samples = rnorm(n = num_MC_samples, 
+                              mean = param_coeff_mean_vec, sd = sqrt(param_coeff_var_vec))
+  
+  
+  
+  
+  
+  density_dataframe=  as.data.frame(sapply(1:(N*M), function(i) {
+                              dnorm(x = random_samples,
+                                    mean = mu_Cont_L0_vec_all_clusters[i], 
+                                    sd = sqrt(sigma_sq_Cont_L0_vec_all_clusters[i]))
+                       }))
+  
+  
+  return_list = list(
+    samples =random_samples,
+    density_df = density_dataframe 
+  )
+  return(return_list)
+  
+}
+
+
+
+sample_L0_cont_multiple = function(MCdensity= NULL,
+                         BNPModels_df,
+                         EDPM_cluster_component_number_df,   # df of dim num_MC_samples times 2
+                         num_MC_samples,                     # number of MC samples to be generated
+                         N,
+                         M,
+                         L0_cont_number,
+                         number_of_L0_bin,
+                         it                                  # an integer from 1:Q (number of post iterations)
+){
+  
+  
+  
+  
+  #get the col num of all cols whose name begin with ksi_r                       
+  ksi_r_col_num = grep("^ksi_r\\[\\d+\\]$", colnames(BNPModels_df))
+  #get the elements of all cols whose name begin with ksi_r for this iter
+  ksi_r_vec = as.numeric(BNPModels_df[it, ksi_r_col_num]) # outer comp prob vec of length N
+  
+  # matrix of dimension M by num_MC_samples: a column for each MC sample
+   ksi_sr_col_name = sapply(1:N, function(outer_comp) {
+   paste0("ksi_sr[", outer_comp, ", ", 1:M, "]")  # Column names for ksi_sr[outer_comp,1] to ksi_sr[outer_comp,M]
+})
+  
+   # matrix of dimension M by N: a column for each outer cluster
+   ksi_sr_mat = apply(ksi_sr_col_name, c(1,2),
+                            function(col_name){BNPModels_df[[col_name]][it]}) 
+  
+
+   mu_Cont_L0_colnames_ordered = unlist(
+      lapply(1:N, function(i) paste0("mu_Cont_L0i[", i, ", ", 1:M,", ", L0_cont_number, "]"))
+   )
+  
+   mu_Cont_L0_colnames = mu_Cont_L0_colnames_ordered[mu_Cont_L0_colnames_ordered %in%
+                                                   colnames(BNPModels_df)]
+   #vector of size N*M
+   mu_Cont_L0_vec_all_clusters = as.numeric(sapply(mu_Cont_L0_colnames, 
+                                        function(col_name) BNPModels_df[[col_name]][it]))
+ 
+   sigma_sq_Cont_L0_colnames_ordered = unlist(
+    lapply(1:N, function(i) paste0("sigma_sq_Cont_L0i[", i, ", ", 1:M,", ", L0_cont_number, "]"))
+   )
+  
+   sigma_sq_Cont_L0_colnames =  sigma_sq_Cont_L0_colnames_ordered[
+                                    sigma_sq_Cont_L0_colnames_ordered %in%
+                                                   colnames(BNPModels_df)]
+   #vector of size N*M
+   sigma_sq_Cont_L0_vec_all_clusters = as.numeric(sapply(sigma_sq_Cont_L0_colnames, 
+                                        function(col_name) BNPModels_df[[col_name]][it]))
+  
+   
+  
+  # treat the nested finite mixture model as a single-level mixture model with N*M  components and compute component probs
+  total_component_prob = c()  #vector of size N*M
+  for(i in 1:N){
+    total_component_prob = c(total_component_prob, (ksi_r_vec[i] *
+                                                      as.numeric(ksi_sr_mat[,i])))
+  }
+  
+  
+  if (number_of_L0_bin ==0) {
+  # Extract coefficients for the specific iteration: vectors of length num_MCsamples
+  param_coeff_mean_vec = as.numeric(apply(EDPM_cluster_component_number_df,1,
+      function(x){
+        BNPModels_df[[paste0("mu_Cont_L0i[", x[1], ", ", x[2],", ", L0_cont_number, "]")]][it]}))
+  
+  param_coeff_var_vec = as.numeric(apply(EDPM_cluster_component_number_df,1,
+      function(x){BNPModels_df[[paste0("sigma_sq_Cont_L0i[", x[1], ", ", x[2],", ", L0_cont_number, "]")]][it]}))
+  
+  }else{
+    ### Sample component numbers (one for each MC sample) based on the total number of clusters (N*M)
+    ## Compute weights/new mixture probabilities
+    weights_num = sweep(MCdensity, 2, total_component_prob, `*`)
+    weights_denom=  rowSums(weights_num)
+    zero_rows = weights_denom == 0
+    weights = weights_num/weights_denom
+    # Handle rows where weights_denom was zero
+    weights[zero_rows, ] = 1 / ncol(weights)  # Assign equal weights across columns
+    component_vec =  apply(weights, 1, function(probabilities) {
+      sample(c(1:(N*M)), size = 1, prob = probabilities)
+    })
+    param_coeff_mean_vec = mu_Cont_L0_vec_all_clusters[component_vec]
+    #print(param_coeff_mean_vec)
+    param_coeff_var_vec = sigma_sq_Cont_L0_vec_all_clusters[component_vec]
+    #print(param_coeff_var_vec)
+  }
+  
+  
+  # Sample the continuous outcome from a Normal distribution
+  random_samples = rnorm(n = num_MC_samples, mean = param_coeff_mean_vec, 
+                         sd = sqrt(param_coeff_var_vec))
+  
+  
+  
+  
+  
+  density_dataframe=  as.data.frame(sapply(1:(N*M), function(i) {
+                              dnorm(x = random_samples,
+                                    mean = mu_Cont_L0_vec_all_clusters[i], 
+                                    sd = sqrt(sigma_sq_Cont_L0_vec_all_clusters[i]))
+                       }))
+  
+  
+  return_list = list(
+    samples =random_samples,
+    density_df = density_dataframe 
+  )
+  return(return_list)
+  
+}
+
+
+
+
+get_Zt_density_df = function(x,                                  #vector at which we want to compute the density
+                             MCdata,
+                             BNPModels_df,
+                             age_grid_spline_basis,              # NEW: list of spline basis vectors for each age
+                             bi_Z_vec,                           # NEW: pre-sampled random effects for treatment
+                             num_MC_samples,                     # number of MC samples to be generated
+                             N,
+                             M,
+                             num_theta_param,                    # number of L0 INCLUDING intercept
+                             num_eta_param,                      # number of spline coefficients (D)
+                             age_grid_index,                     # k in a_1, ..., a_K
+                             it,                                 # an integer from 1:Q (number of post iterations)
+                             return_log = TRUE                   # NEW: return log-densities for numerical stability
+){
+
+  #extract theta coefficients for the specific iteration ( param_coeff_theta_Zt_df is a num_components * num_theta_param dim. matrix)
+  param_coeff_theta_Zt_df = matrix(nrow = N*M, ncol = num_theta_param)
+  for(k in 1:num_theta_param){
+    theta_Zt_colnames_ordered = unlist(
+    lapply(1:N, function(i) paste0("theta_Z_t[", i, ", ", 1:M,", ", k, "]"))
+   )
+
+   theta_Zt_colnames =  theta_Zt_colnames_ordered[theta_Zt_colnames_ordered %in%
+                                                   colnames(BNPModels_df)]
+   #df with nrow = N.M, ncol = num_theta_param
+   param_coeff_theta_Zt_df[,k] = as.numeric(sapply(theta_Zt_colnames,
+                                        function(col_name) BNPModels_df[[col_name]][it]))
+  }
+
+
+  #extract eta coefficients for the specific iteration (param_coeff_eta_Zt_mat is a (N*M) x num_eta_param matrix)
+  param_coeff_eta_Zt_mat = matrix(nrow = N*M, ncol = num_eta_param)
+  for(d in 1:num_eta_param){
+    eta_Zt_colnames_ordered = unlist(
+      lapply(1:N, function(i) paste0("eta_Z_t[", i, ", ", 1:M,", ", d, "]"))
+    )
+
+    eta_Zt_colnames =  eta_Zt_colnames_ordered[eta_Zt_colnames_ordered %in%
+                                                     colnames(BNPModels_df)]
+    # Matrix with nrow = N*M, ncol = num_eta_param (D)
+    param_coeff_eta_Zt_mat[,d] = as.numeric(sapply(eta_Zt_colnames,
+                                          function(col_name) BNPModels_df[[col_name]][it]))
+  }
+
+  # Get spline basis for this age
+  B_i_at_age = age_grid_spline_basis[[age_grid_index]]  # Vector of length D
+
+  # Compute spline contribution for each cluster: eta %*% B_i(a_k)
+  # This is a vector of length N*M
+  eta_contribution = as.vector(param_coeff_eta_Zt_mat %*% B_i_at_age)
+
+  # Fixed effects: theta * L0 (num_MC_samples x N*M matrix)
+  # Use drop=FALSE to ensure MCdata maintains matrix structure
+  theta_contribution = as.matrix(MCdata[, 1:num_theta_param, drop = FALSE]) %*%
+                       t(as.matrix(param_coeff_theta_Zt_df))
+
+  # Add spline contribution to each column (cluster)
+  fixed_effects_mat = sweep(theta_contribution, 2, eta_contribution, FUN = "+")
+
+  # Use the pre-sampled random effects (passed as parameter)
+  # bi_Z_vec has already been subsetted to match num_MC_samples in the calling function
+  bi_Zt = bi_Z_vec
+
+  density_df_prob = pnorm(fixed_effects_mat + bi_Zt) # this is num_MCsample * MN dim df
+
+  if(return_log) {
+    # Return LOG-densities for numerical stability
+    # log(dbinom(x, 1, p)) = x*log(p) + (1-x)*log(1-p)
+    log_density_dataframe = as.matrix(sapply(1:(N*M), function(col_idx) {
+      p = density_df_prob[, col_idx]
+      # Clamp probabilities to avoid log(0)
+      p = pmax(pmin(p, 1 - 1e-15), 1e-15)
+      x * log(p) + (1 - x) * log(1 - p)
+    }))
+    return(log_density_dataframe)
+  } else {
+    # Original behavior: return raw densities
+    density_dataframe = as.data.frame(apply(density_df_prob, 2, function(p) {
+      dbinom(x, size = 1, prob = p)
+    }))
+    return(density_dataframe)
+  }
+}
+
+
+
+sample_binary_Lt = function(MCdata,                             # MC data upto this point in the temporal order
+                     MClogdensity,                       # MC LOG-density upto this point (matrix of log values)
+                     BNPModels_df,
+                     age_grid_spline_basis,              # list of spline basis vectors for each age
+                     bi_L_vec,                           # pre-sampled random effects for confounder
+                     num_MC_samples,                     # number of MC samples to be generated
+                     N,
+                     M,
+                     num_theta_param,                    # number of L0 INCLUDING intercept
+                     num_eta_param,                      # number of spline coefficients
+                     age_grid_index,                     # k in a_1, ..., a_K
+                     it                                  # an integer from 1:Q (number of post iterations)
+){
+
+  #extract coefficients for the specific iteration ( param_coeff_theta_Lt_df is a num_components * num_L0 dim. matrix)
+  param_coeff_theta_Lt_df = matrix(nrow = N*M, ncol = num_theta_param)
+  for(k in 1:num_theta_param){
+    theta_Lt_colnames_ordered = unlist(
+    lapply(1:N, function(i) paste0("theta_L_t[", i, ", ", 1:M,", ", k, "]"))
+   )
+
+   theta_Lt_colnames =  theta_Lt_colnames_ordered[theta_Lt_colnames_ordered %in%
+                                                   colnames(BNPModels_df)]
+   param_coeff_theta_Lt_df[,k] = as.numeric(sapply(theta_Lt_colnames,
+                                        function(col_name) BNPModels_df[[col_name]][it]))
+  }
+
+
+  #extract eta coefficients for the specific iteration (param_coeff_eta_Lt_mat is a (N*M) x num_eta_param matrix)
+  param_coeff_eta_Lt_mat = matrix(nrow = N*M, ncol = num_eta_param)
+  for(d in 1:num_eta_param){
+    eta_Lt_colnames_ordered = unlist(
+      lapply(1:N, function(i) paste0("eta_L_t[", i, ", ", 1:M,", ", d, "]"))
+    )
+
+    eta_Lt_colnames =  eta_Lt_colnames_ordered[eta_Lt_colnames_ordered %in%
+                                                     colnames(BNPModels_df)]
+    param_coeff_eta_Lt_mat[,d] = as.numeric(sapply(eta_Lt_colnames,
+                                          function(col_name) BNPModels_df[[col_name]][it]))
+  }
+
+  # Get spline basis for this age
+  B_i_at_age = age_grid_spline_basis[[age_grid_index]]  # Vector of length D
+
+  # Compute spline contribution for each cluster: eta %*% B_i(a_k)
+  eta_contribution = as.vector(param_coeff_eta_Lt_mat %*% B_i_at_age)
+
+  # Fixed effects: theta * L0 (num_MC_samples x N*M matrix)
+  theta_contribution = as.matrix(MCdata[, 1:num_theta_param, drop = FALSE]) %*%
+                       t(as.matrix(param_coeff_theta_Lt_df))
+
+  # Add spline contribution to each column (cluster)
+  fixed_effects_mat = sweep(theta_contribution, 2, eta_contribution, FUN = "+")
+
+  #get the col num of all cols whose name begin with ksi_r
+  ksi_r_col_num = grep("^ksi_r\\[\\d+\\]$", colnames(BNPModels_df))
+  ksi_r_vec = as.numeric(BNPModels_df[it, ksi_r_col_num]) # outer comp prob vec of length N
+
+  # matrix of dimension M by N
+  ksi_sr_col_name = sapply(1:N, function(outer_comp) {
+    paste0("ksi_sr[", outer_comp, ", ", 1:M, "]")
+  })
+
+  ksi_sr_mat = apply(ksi_sr_col_name, c(1,2),
+                     function(col_name){BNPModels_df[[col_name]][it]})
+
+  # Use the pre-sampled random effects
+  bi_Lt = bi_L_vec
+
+  # Compute LOG prior weights for each component (length N*M)
+  log_prior_weights = c()
+  for(i in 1:N){
+    log_prior_weights = c(log_prior_weights, log(ksi_r_vec[i]) +
+                           log(as.numeric(ksi_sr_mat[,i])))
+  }
+
+  # Compute normalized weights using log-sum-exp trick
+  # MClogdensity is now a matrix of LOG-densities
+  weights = compute_weights_from_log_density(MClogdensity, log_prior_weights)
+
+  # Sample component for each MC sample
+  component_vec = apply(weights, 1, function(probabilities) {
+    sample(c(1:(N*M)), size = 1, prob = probabilities)
+  })
+
+  # Extract sampling probability params based on the component number drawn
+  theta_Lt_sample_df = param_coeff_theta_Lt_df[component_vec, , drop=FALSE]
+  eta_Lt_sample_mat = param_coeff_eta_Lt_mat[component_vec, , drop=FALSE]
+
+  # Get spline basis for this age
+  B_i_at_age = age_grid_spline_basis[[age_grid_index]]
+
+  # Compute eta %*% B_i(a_k) for each MC sample
+  eta_Lt_sample_contribution = as.vector(eta_Lt_sample_mat %*% B_i_at_age)
+
+  # Compute sampling probability for num_MC_samples MC samples
+  theta_Lt_prob = pnorm(rowSums(MCdata[, 1:num_theta_param, drop = FALSE] * theta_Lt_sample_df)
+                        + eta_Lt_sample_contribution
+                        + bi_Lt)
+  # Sample the binary outcome from a Bernoulli distribution
+  random_samples = rbinom(num_MC_samples, 1, theta_Lt_prob)
+
+  # Compute LOG-densities for the sampled values
+  density_df_prob = pnorm(fixed_effects_mat + bi_Lt) # num_MCsample * N*M dim
+
+  # Compute log-densities: log(dbinom(x, 1, p)) = x*log(p) + (1-x)*log(1-p)
+  log_density_mat = as.matrix(sapply(1:(N*M), function(col_idx) {
+    p = density_df_prob[, col_idx]
+    # Clamp probabilities to avoid log(0)
+    p = pmax(pmin(p, 1 - 1e-15), 1e-15)
+    random_samples * log(p) + (1 - random_samples) * log(1 - p)
+  }))
+
+  return_list = list(
+    samples = random_samples,
+    log_density_df = log_density_mat  # NOW RETURNS LOG-DENSITIES
+  )
+  return(return_list)
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+sample_continuous_Mt = function(MCdata,                             # MC data upto this point in the temporal order
+                     MClogdensity,                       # MC LOG-density upto this point (matrix of log values)
+                     BNPModels_df,
+                     age_grid_spline_basis,              # list of spline basis vectors for each age
+                     bi_M_vec,                           # pre-sampled random effects for mediator
+                     num_MC_samples,                     # number of MC samples to be generated
+                     N,
+                     M,
+                     num_theta_param,                    # number of L0 INCLUDING intercept
+                     num_eta_param,                      # number of spline coefficients
+                     age_grid_index,                     # k in a_1, ..., a_K
+                     it                                  # an integer from 1:Q (number of post iterations)
+){
+
+  #extract coefficients for the specific iteration
+  param_coeff_theta_Mt_df = matrix(nrow = N*M, ncol = num_theta_param)
+  for(k in 1:num_theta_param){
+    theta_Mt_colnames_ordered = unlist(
+    lapply(1:N, function(i) paste0("theta_M_t[", i, ", ", 1:M,", ", k, "]"))
+   )
+
+   theta_Mt_colnames =  theta_Mt_colnames_ordered[theta_Mt_colnames_ordered %in%
+                                                   colnames(BNPModels_df)]
+   param_coeff_theta_Mt_df[,k] = as.numeric(sapply(theta_Mt_colnames,
+                                        function(col_name) BNPModels_df[[col_name]][it]))
+  }
+
+  sigSq_Mt_colnames_ordered = unlist(
+    lapply(1:N, function(i) paste0("sigma_sq_M_t[", i, ", ", 1:M, "]"))
+   )
+
+   sigSq_Mt_colnames =  sigSq_Mt_colnames_ordered[sigSq_Mt_colnames_ordered %in%
+                                                   colnames(BNPModels_df)]
+   # vector of length NM
+   param_coeff_var_vec = as.numeric(sapply(sigSq_Mt_colnames,
+                                        function(col_name) BNPModels_df[[col_name]][it]))
+
+  #extract eta coefficients for the specific iteration
+  param_coeff_eta_Mt_mat = matrix(nrow = N*M, ncol = num_eta_param)
+  for(d in 1:num_eta_param){
+    eta_Mt_colnames_ordered = unlist(
+      lapply(1:N, function(i) paste0("eta_M_t[", i, ", ", 1:M,", ", d, "]"))
+    )
+
+    eta_Mt_colnames =  eta_Mt_colnames_ordered[eta_Mt_colnames_ordered %in%
+                                                     colnames(BNPModels_df)]
+    param_coeff_eta_Mt_mat[,d] = as.numeric(sapply(eta_Mt_colnames,
+                                          function(col_name) BNPModels_df[[col_name]][it]))
+  }
+
+  # Get spline basis for this age
+  B_i_at_age = age_grid_spline_basis[[age_grid_index]]
+
+  # Compute spline contribution for each cluster
+  eta_contribution = as.vector(param_coeff_eta_Mt_mat %*% B_i_at_age)
+
+  # Fixed effects: theta * L0 (num_MC_samples x N*M matrix)
+  theta_contribution = as.matrix(MCdata[, 1:num_theta_param, drop = FALSE]) %*%
+                       t(as.matrix(param_coeff_theta_Mt_df))
+
+  # Add spline contribution to each column (cluster)
+  fixed_effects_mat = sweep(theta_contribution, 2, eta_contribution, FUN = "+")
+
+  #get the col num of all cols whose name begin with ksi_r
+  ksi_r_col_num = grep("^ksi_r\\[\\d+\\]$", colnames(BNPModels_df))
+  ksi_r_vec = as.numeric(BNPModels_df[it, ksi_r_col_num])
+
+  # matrix of dimension M by N
+  ksi_sr_col_name = sapply(1:N, function(outer_comp) {
+    paste0("ksi_sr[", outer_comp, ", ", 1:M, "]")
+  })
+
+  ksi_sr_mat = apply(ksi_sr_col_name, c(1,2),
+                     function(col_name){BNPModels_df[[col_name]][it]})
+
+  # Use the pre-sampled random effects
+  bi_Mt = bi_M_vec
+
+  # Compute LOG prior weights for each component (length N*M)
+  log_prior_weights = c()
+  for(i in 1:N){
+    log_prior_weights = c(log_prior_weights, log(ksi_r_vec[i]) +
+                           log(as.numeric(ksi_sr_mat[,i])))
+  }
+
+  # Compute normalized weights using log-sum-exp trick
+  weights = compute_weights_from_log_density(MClogdensity, log_prior_weights)
+
+  # Sample component for each MC sample
+  component_vec = apply(weights, 1, function(probabilities) {
+    sample(c(1:(N*M)), size = 1, prob = probabilities)
+  })
+
+  # Extract sampling probability params based on the component number drawn
+  theta_Mt_sample_df = param_coeff_theta_Mt_df[component_vec, , drop=FALSE]
+  eta_Mt_sample_mat = param_coeff_eta_Mt_mat[component_vec, , drop=FALSE]
+
+  # Extract sampling var param based on the component number drawn
+  var_sample_vec = param_coeff_var_vec[component_vec]
+
+  # Get spline basis for this age
+  B_i_at_age = age_grid_spline_basis[[age_grid_index]]
+
+  # Compute eta %*% B_i(a_k) for each MC sample
+  eta_Mt_sample_contribution = as.vector(eta_Mt_sample_mat %*% B_i_at_age)
+
+  # Compute sampling mean for num_MC_samples MC samples
+  mean_sample_vec = rowSums(MCdata[, 1:num_theta_param, drop = FALSE] * theta_Mt_sample_df) +
+                    eta_Mt_sample_contribution +
+                    bi_Mt
+
+  # Sample from a Normal distribution
+  random_samples = rnorm(num_MC_samples, mean_sample_vec, sqrt(var_sample_vec))
+
+  # Compute LOG-densities for the sampled values
+  density_df_mean = fixed_effects_mat + bi_Mt  # num_MCsample * N*M dim
+
+  # Compute log-densities: log(dnorm(x, mu, sigma)) = -0.5*log(2*pi*sigma^2) - (x-mu)^2/(2*sigma^2)
+  log_density_mat = as.matrix(sapply(1:(N*M), function(col_idx) {
+    mu = density_df_mean[, col_idx]
+    sigma_sq = param_coeff_var_vec[col_idx]
+    # Ensure variance is positive
+    sigma_sq = pmax(sigma_sq, 1e-15)
+    -0.5 * log(2 * pi * sigma_sq) - (random_samples - mu)^2 / (2 * sigma_sq)
+  }))
+
+  return_list = list(
+    samples = random_samples,
+    log_density_df = log_density_mat  # NOW RETURNS LOG-DENSITIES
+  )
+  return(return_list)
+}
+
+
+compute_surv_age_grid = function(MCdata,              # MC data upto this point in the temporal order
+                     MClogdensity,                    # MC LOG-density upto this point (matrix of log values)
+                     BNPModels_df,
+                     age_grid,
+                     age_grid_index,                     # k in a_1, ..., a_K
+                     previous_age = NULL,                # a_{k-1} for interval-specific hazard
+                     age = age_grid[age_grid_index],
+                     num_MC_samples,                     # number of MC samples to be generated
+                     N,
+                     M,
+                     lambda0_piecewise_exp_model_disjoint_intervals_vec,  # disjoint age interval vector
+                     num_beta_Cox_model_param,           # number of Cox regression param
+                     num_lambda_b_param,
+                     it                                  # an integer from 1:Q (number of post iterations)
+){
+
+  # DIAGNOSTIC: Check input log-densities for issues
+  if(any(is.na(MClogdensity)) | any(is.nan(MClogdensity))) {
+    num_bad_density = sum(is.na(MClogdensity) | is.nan(MClogdensity))
+    cat("WARNING:", num_bad_density, "NaN/NA in input MClogdensity at age", age, "\n")
+    # Replace NaN/NA with a large negative value (log of tiny density)
+    MClogdensity[is.na(MClogdensity) | is.nan(MClogdensity)] = -700
+  }
+
+  ###############################################################################
+  ########################### Extract parameters ################################
+  ###############################################################################
+
+  #extract Cox model coefficients for the specific iteration
+  beta_Cox_colnames_ordered = unlist(lapply(1:N, function(i) paste0("beta_Ti[",
+                                   i, ", ", 1:num_beta_Cox_model_param, "]")))
+  beta_Cox_colnames =  beta_Cox_colnames_ordered[beta_Cox_colnames_ordered %in%
+                                                   colnames(BNPModels_df)]
+  param_Cox_coeff_mean_df = matrix(sapply(beta_Cox_colnames,
+                            function(col_name) BNPModels_df[[col_name]][it]),
+                            nrow = N, ncol = num_beta_Cox_model_param, byrow = TRUE)
+
+  #extract baseline hazard coefficients for the specific iteration
+  lambda_b_colnames_ordered = unlist(lapply(1:N, function(i) paste0("lambda_b[",
+                                   i, ", ", 1:num_lambda_b_param, "]")))
+  lambda_b_colnames =  lambda_b_colnames_ordered[lambda_b_colnames_ordered %in%
+                                                   colnames(BNPModels_df)]
+  lambda_b_coeff_df = matrix(sapply(lambda_b_colnames,
+                            function(col_name) BNPModels_df[[col_name]][it]),
+                            nrow = N, ncol = num_lambda_b_param, byrow = TRUE)
+
+  ###############################################################################
+  ################# Figure out cluster membership for each MC sample ############
+  ###############################################################################
+
+  #get the col num of all cols whose name begin with ksi_r
+  ksi_r_col_num = grep("^ksi_r\\[\\d+\\]$", colnames(BNPModels_df))
+  ksi_r_vec = as.numeric(BNPModels_df[it, ksi_r_col_num]) # outer comp prob vec of length N
+
+  # matrix of dimension M by N
+  ksi_sr_col_name = sapply(1:N, function(outer_comp) {
+    paste0("ksi_sr[", outer_comp, ", ", 1:M, "]")
+  })
+
+  ksi_sr_mat = apply(ksi_sr_col_name, c(1,2),
+                     function(col_name){BNPModels_df[[col_name]][it]})
+
+  ksi_sr_df = as.data.frame(t(ksi_sr_mat)) # nrow = N, ncol = M, sum(row) =1
+
+  # Compute weights using LOG-SUM-EXP trick for numerical stability
+  # For survival, we need to marginalize over OUTER clusters (N) after marginalizing over inner clusters (M)
+  # log_weights_unnorm[i, r] = log(sum_s exp(log_density[i, (r-1)*M + s] + log(ksi_sr[r,s]))) + log(ksi_r[r])
+
+  log_weights_outer = matrix(0, nrow = num_MC_samples, ncol = N)
+
+  for (r in 1:N) {
+    start_col = (r - 1) * M + 1
+    end_col = r * M
+
+    # Log-densities for inner clusters within outer cluster r
+    log_density_block = as.matrix(MClogdensity[, start_col:end_col, drop = FALSE])
+
+    # Log inner cluster weights for outer cluster r
+    log_inner_weights = log(as.numeric(ksi_sr_df[r,]))
+
+    # Add log inner weights to log densities
+    log_density_plus_inner = sweep(log_density_block, 2, log_inner_weights, FUN = "+")
+
+    # Log-sum-exp over inner clusters for each MC sample
+    log_marginal_over_inner = apply(log_density_plus_inner, 1, log_sum_exp)
+
+    # Add log outer cluster weight
+    log_weights_outer[, r] = log_marginal_over_inner + log(ksi_r_vec[r])
+  }
+
+  # Normalize weights using log-sum-exp
+  log_denom = apply(log_weights_outer, 1, log_sum_exp)
+  weights = exp(sweep(log_weights_outer, 1, log_denom, FUN = "-"))
+
+  # Handle numerical issues
+  bad_rows = !is.finite(log_denom) | apply(weights, 1, function(x) any(is.na(x) | is.nan(x)))
+  if(any(bad_rows)) {
+    weights[bad_rows, ] = 1 / N
+  }
+  
+  
+  #sample the outer component number for each num_MC_samples subjects
+  #outer_comp_num = apply(weights, 1, function(w) sample(1:ncol(weights), size = 1, prob = w))
+  
+  
+  
+  
+  ###############################################################################
+  ############### Compute cumulative hazard for each MC sample  #################
+  ###############################################################################
+
+  # NOTE: MCdata is passed WITHOUT the intercept column, so use all columns
+  # The intercept is removed in MCInteg before calling this function
+  linear_predictor = as.matrix(MCdata) %*% t(as.matrix(param_Cox_coeff_mean_df))
+
+  # DIAGNOSTIC: Check for extreme values in linear predictor before exp()
+  if(any(is.na(linear_predictor)) | any(is.nan(linear_predictor))) {
+    cat("WARNING: NaN/NA in linear predictor at age", age, "\n")
+  }
+  if(any(linear_predictor > 100, na.rm=TRUE)) {
+    cat("WARNING: Extreme linear predictor values (>100) at age", age, "\n")
+    cat("  Range: [", min(linear_predictor, na.rm=TRUE), ",", max(linear_predictor, na.rm=TRUE), "]\n")
+  }
+
+  exponential_component_df = exp(linear_predictor)
+
+   if (is.null(previous_age)) {
+    start_age = 0
+  } else {
+    start_age = previous_age
+  }
+
+  # Get piecewise intervals for the interval [start_age, age]
+  # Intervals that overlap with [start_age, age]
+  vb_vec_start = lambda0_piecewise_exp_model_disjoint_intervals_vec[
+    lambda0_piecewise_exp_model_disjoint_intervals_vec <= age]
+
+  vb_vec_before_start = lambda0_piecewise_exp_model_disjoint_intervals_vec[
+    lambda0_piecewise_exp_model_disjoint_intervals_vec <= start_age]
+
+  # Find which interval start_age and age fall into
+  b_index_start = findInterval(start_age, lambda0_piecewise_exp_model_disjoint_intervals_vec)
+  b_index_end = findInterval(age, lambda0_piecewise_exp_model_disjoint_intervals_vec)
+  b_index_end = min(b_index_end, num_lambda_b_param)  # Cap at max interval
+
+  # Initialize cumulative hazard contribution
+  sum_lambda_c_times_vcdiff = rep(0, N)
+
+  # Case 1: start_age and age are in the SAME piecewise interval
+  if (b_index_start == b_index_end && b_index_end > 0) {
+    sum_lambda_c_times_vcdiff = (age - start_age) * lambda_b_coeff_df[, b_index_end]
+
+  } else {
+    # Case 2: start_age and age span MULTIPLE intervals
+
+    # Part A: Partial contribution from the interval containing start_age
+    if (b_index_start > 0 && b_index_start <= num_lambda_b_param) {
+      # Contribution from start_age to the end of its interval
+      interval_end = lambda0_piecewise_exp_model_disjoint_intervals_vec[b_index_start + 1]
+      sum_lambda_c_times_vcdiff = sum_lambda_c_times_vcdiff +
+        (interval_end - start_age) * lambda_b_coeff_df[, b_index_start]
+    }
+
+    # Part B: Full contribution from complete intervals between start and end
+    if (b_index_end > b_index_start + 1) {
+      # Intervals fully contained in [start_age, age]
+      for (c in (b_index_start + 1):(b_index_end - 1)) {
+        if (c <= num_lambda_b_param) {
+          interval_length = lambda0_piecewise_exp_model_disjoint_intervals_vec[c + 1] -
+                           lambda0_piecewise_exp_model_disjoint_intervals_vec[c]
+          sum_lambda_c_times_vcdiff = sum_lambda_c_times_vcdiff +
+            interval_length * lambda_b_coeff_df[, c]
+        }
+      }
+    }
+
+    # Part C: Partial contribution from the interval containing age
+    if (b_index_end > 0 && b_index_end <= num_lambda_b_param) {
+      interval_start = lambda0_piecewise_exp_model_disjoint_intervals_vec[b_index_end]
+      sum_lambda_c_times_vcdiff = sum_lambda_c_times_vcdiff +
+        (age - interval_start) * lambda_b_coeff_df[, b_index_end]
+    }
+  }
+
+
+  # \Gamma(start_age, age): this is num_MCsample * N dim df
+  # This now represents cumulative hazard for the INTERVAL [start_age, age]
+  cum_hazard_df = sweep(exponential_component_df, 2, sum_lambda_c_times_vcdiff, FUN = `*`)
+
+  # DIAGNOSTIC: Check for NaN in cumulative hazard
+  if(any(is.na(cum_hazard_df)) | any(is.nan(cum_hazard_df))) {
+    cat("WARNING: NaN/NA in cum_hazard_df at age", age, "\n")
+    cat("  exponential_component_df has NaN:", any(is.na(exponential_component_df) | is.nan(exponential_component_df)), "\n")
+    cat("  sum_lambda_c_times_vcdiff has NaN:", any(is.na(sum_lambda_c_times_vcdiff) | is.nan(sum_lambda_c_times_vcdiff)), "\n")
+    cat("  sum_lambda_c_times_vcdiff range: [", min(sum_lambda_c_times_vcdiff, na.rm=TRUE), ",", max(sum_lambda_c_times_vcdiff, na.rm=TRUE), "]\n")
+  }
+
+  local_cdf_df = 1- exp(-cum_hazard_df)
+
+  # DIAGNOSTIC: Check for NaN in local CDF
+  if(any(is.na(local_cdf_df)) | any(is.nan(local_cdf_df))) {
+    num_bad_cdf = sum(is.na(local_cdf_df) | is.nan(local_cdf_df))
+    cat("WARNING:", num_bad_cdf, "NaN/NA values in local_cdf_df at age", age, "\n")
+    cat("  local_cdf_df range: [", min(local_cdf_df, na.rm=TRUE), ",", max(local_cdf_df, na.rm=TRUE), "]\n")
+    # Check if cumulative hazard has extreme values
+    cat("  cum_hazard_df range: [", min(cum_hazard_df, na.rm=TRUE), ",", max(cum_hazard_df, na.rm=TRUE), "]\n")
+  }
+
+  # DIAGNOSTIC: Check weights
+  if(any(is.na(weights)) | any(is.nan(weights))) {
+    num_bad_weights = sum(is.na(weights) | is.nan(weights))
+    cat("WARNING:", num_bad_weights, "NaN/NA values in weights at age", age, "\n")
+    cat("  weights_denom range: [", min(weights_denom, na.rm=TRUE), ",", max(weights_denom, na.rm=TRUE), "]\n")
+  }
+
+  # Calculate weighted product
+  weighted_cdf = weights * local_cdf_df
+
+  if(any(is.na(weighted_cdf)) | any(is.nan(weighted_cdf))) {
+    num_bad_weighted = sum(is.na(weighted_cdf) | is.nan(weighted_cdf))
+    cat("WARNING:", num_bad_weighted, "NaN/NA in weighted_cdf at age", age, "- replacing with 0\n")
+    weighted_cdf[is.na(weighted_cdf) | is.nan(weighted_cdf)] = 0
+  }
+
+  # Calculate death probability
+  death_prob = rowSums(weighted_cdf, na.rm = TRUE)
+
+  if(any(is.na(death_prob)) | any(is.nan(death_prob))) {
+    num_nan_death = sum(is.na(death_prob) | is.nan(death_prob))
+    cat("WARNING:", num_nan_death, "NaN/NA in death_prob at age", age, "- treating as death (prob=1)\n")
+    death_prob[is.na(death_prob) | is.nan(death_prob)] = 1.0
+  }
+
+  # Clamp death probabilities to [0, 1]
+  if(any(death_prob > 1, na.rm=TRUE)) {
+    num_out = sum(death_prob > 1, na.rm=TRUE)
+    cat("WARNING:", num_out, "subjects with death prob > 1 at age", age, "- clamping to 1\n")
+  }
+  death_prob = pmin(pmax(death_prob, 0), 1)
+
+  # This is now P(die in interval [start_age, age] | survived to start_age, covariates)
+  # So survival probability is 1 - P(die)
+  surv_vec = 1 - death_prob
+  
+  
+  return(surv_vec)
+  
+  
+}
+
+
+
+
+
+
+
+
+
+
+  
+
+
+
+
+
+
+
+
+
+
+
+########################################################################################
+######.............Function for MC integration (No Competing Event).............########
+######.................. CORRECTED TO MATCH ALGORITHM 1 IN PAPER ................########
+########################################################################################
+#
+# Algorithm 1 from the paper specifies the following order at each age a_k:
+#   Step 2(d)(i): If subject alive at a_{k-1}:
+#       - Sample L(a_k) under regime z_1(a_k)  [confounder under treatment regime]
+#       - Sample M(a_k) under regime z_2(a_k)  [mediator under control regime for S_{z,z*}]
+#   Step 2(d)(ii): Compute interval-specific survival p^c_{a_{k-1} -> a_k}
+#                  conditional on z_1(a_k), L(a_k), M(a_k), L_0
+#   Step 2(d)(iii): Update cumulative survival: S^c(a_k) = S^c(a_{k-1}) * p^c
+#   Step 2(d)(iv): Generate survival indicator: s^c_{a_k} = Bernoulli(p^c)
+#
+#
+########################################################################################
+
+MCInteg <- function(var.type, # Vector of variable specifications for data.
+                    BNPModels, #fitted BNP model parameter samples list
+                    fixed.regime.trt, # A vector specifying the Exposure regime Z (z_1)
+                    fixed.regime.control, # A vector specifying the Exposure regime Z_star (z_2)
+                    age_grid,             # age grid at which longitudinal data predictions are made
+                    piecewise_exp_model_disjoint_intervals_vec,
+                    num_piecewise_lambda_b,         #B: num of lambda_b's
+                    num_longitudinal_spline_coeffs, # num of coeffs (ETAs) in the longitudinal data model
+                    J=10000, # Size of pseudo data (C* in Algorithm 1). Default is set to 10000.
+                    Ndraws=1000, # Number of posterior draws (Q in Algorithm 1). Default is set to 1000.
+                    num_outer_clusters,
+                    num_inner_clusters,
+                    num_Bin_L0,
+                    num_Cont_L0,
+                    ...
+){
+
+  n_L0 <- length(which(var.type=="L0")) # Number of baseline confounder variables INCLUDING the intercept
+  n_Fi <- length(which(var.type=="Fi")) # Number of fixed (treatment) time points
+  K <- length(age_grid)  # Number of age grid points
+
+  # Validation checks
+  if(!is.null(fixed.regime.trt)){
+    if (length(fixed.regime.trt) != n_Fi) stop("Error: The number of fixed variables is not equal to the length of the fixed regime(s)")
+  }
+
+  if(!is.null(fixed.regime.control)){
+    if (length(fixed.regime.control) != n_Fi) stop("Error: The number of fixed variables is not equal to the length of the fixed regime(s)")
+  }
+
+  ########################################################
+  ## Create matrix to store the output: S_{z1,z2}(a_k) for each age and posterior draw
+  S_zzstar_mat <- matrix(nrow = K, ncol = Ndraws)
+
+  ########################################################
+  ## Main loop over posterior draws (Step 3 in Algorithm 1)
+  for(it in 1:Ndraws) {
+
+    intercept = rep(1, J)
+
+    # Pre-compute spline basis for all ages in the grid
+    age_grid_spline_basis = compute_age_grid_spline_basis(age_grid, knots)
+
+    #############################################################
+    # Step 2(b): Sample random effects ONCE per posterior iteration
+    # These are subject-specific and remain constant across ages
+    #############################################################
+    bi_M_sig_sq_q = BNPModels$bi_M_sig_sq[it]
+    bi_L_sig_sq_q = BNPModels$bi_L_sig_sq[it]
+    bi_Z_sig_sq_q = BNPModels$bi_Z_sig_sq[it]
+
+    bi_M_vec = rnorm(J, mean = 0, sd = sqrt(bi_M_sig_sq_q))
+    bi_L_vec = rnorm(J, mean = 0, sd = sqrt(bi_L_sig_sq_q))
+    bi_Z_vec = rnorm(J, mean = 0, sd = sqrt(bi_Z_sig_sq_q))
+
+    #############################################################
+    # Step 2(a): Sample baseline covariates L_0 from the EDPM mixture
+    # USING LOG-DENSITIES for numerical stability
+    #############################################################
+    # Initialize with zeros (log of 1) instead of ones
+    log_density_sum_df = matrix(0, nrow = J, ncol = num_outer_clusters * num_inner_clusters)
+
+    EDPM_cluster_component_number = compute_EDPM_cluster_component_number(
+      BNPModels_df = BNPModels,
+      num_MC_samples = J,
+      N = num_outer_clusters,
+      M = num_inner_clusters,
+      it = it
+    )
+
+    # Sample binary baseline confounders
+    if(num_Bin_L0 == 1){
+      L0_bin_sampled_vec_iter = sample_L0_bin_single(
+        MCdensity = NULL,
+        BNPModels_df = BNPModels,
+        EDPM_cluster_component_number_df = EDPM_cluster_component_number,
+        num_MC_samples = J,
+        N = num_outer_clusters,
+        M = num_inner_clusters,
+        it = it)
+      L0_data = cbind(intercept, L0_bin_sampled_vec_iter$samples)
+      # ADD log-densities (convert from raw density to log)
+      log_density_sum_df = log_density_sum_df + safe_log(L0_bin_sampled_vec_iter$density_df)
+
+    } else if(num_Bin_L0 > 1){
+      L0_bin_sampled_mat_iter = NULL
+      for (k in 1:num_Bin_L0){
+        L0_bin_sampled_vec_iter_k = sample_L0_bin_multiple(
+          MCdensity = exp(log_density_sum_df),  # These L0 functions still use raw density
+          BNPModels_df = BNPModels,
+          EDPM_cluster_component_number_df = EDPM_cluster_component_number,
+          num_MC_samples = J,
+          N = num_outer_clusters,
+          M = num_inner_clusters,
+          L0_bin_number = k,
+          it = it)
+        L0_bin_sampled_mat_iter = cbind(L0_bin_sampled_mat_iter,
+                                        L0_bin_sampled_vec_iter_k$samples)
+        # ADD log-densities
+        log_density_sum_df = log_density_sum_df + safe_log(L0_bin_sampled_vec_iter_k$density_df)
+      }
+      L0_data = cbind(intercept, L0_bin_sampled_mat_iter)
+    }
+
+    # Sample continuous baseline confounders
+    if(num_Cont_L0 == 1){
+      L0_cont_sampled_vec_iter = sample_L0_cont_single(
+        MCdensity = exp(log_density_sum_df),  # Convert back for L0 functions
+        BNPModels_df = BNPModels,
+        EDPM_cluster_component_number_df = EDPM_cluster_component_number,
+        num_MC_samples = J,
+        N = num_outer_clusters,
+        M = num_inner_clusters,
+        number_of_L0_bin = num_Bin_L0,
+        it = it)
+      L0_data = cbind(L0_data, L0_cont_sampled_vec_iter$samples)
+      # ADD log-densities
+      log_density_sum_df = log_density_sum_df + safe_log(L0_cont_sampled_vec_iter$density_df)
+
+    } else if(num_Cont_L0 > 1){
+      L0_cont_sampled_mat_iter = NULL
+      for (k in 1:num_Cont_L0){
+        L0_cont_sampled_vec_iter_k = sample_L0_cont_multiple(
+          MCdensity = exp(log_density_sum_df),  # Convert back for L0 functions
+          BNPModels_df = BNPModels,
+          EDPM_cluster_component_number_df = EDPM_cluster_component_number,
+          num_MC_samples = J,
+          N = num_outer_clusters,
+          M = num_inner_clusters,
+          L0_cont_number = k,
+          number_of_L0_bin = num_Bin_L0,
+          it = it)
+        L0_cont_sampled_mat_iter = cbind(L0_cont_sampled_mat_iter,
+                                         L0_cont_sampled_vec_iter_k$samples)
+        # ADD log-densities
+        log_density_sum_df = log_density_sum_df + safe_log(L0_cont_sampled_vec_iter_k$density_df)
+      }
+      L0_data = cbind(L0_data, L0_cont_sampled_mat_iter)
+    }
+
+    #############################################################
+    # Step 2(c): Initialize survival indicators and cumulative survival
+    # s^c_{a_0} = 1 and S^c(a_0) = 1 for all MC samples
+    #############################################################
+    cumulative_survival_prob = rep(1.0, J)  # S^c(a_0) = 1
+    alive_indicator = rep(TRUE, J)          # s^c_{a_0} = 1
+    previous_age_value = 0                  # a_0 = 0
+
+    # Initialize LOG-density sums for two regimes (now using log-space!)
+    log_density_sum_trt = log_density_sum_df      # For regime z_1
+    log_density_sum_control = log_density_sum_df  # For regime z_2
+
+    #############################################################
+    # Step 2(d): Sequential loop over age grid k = 1, ..., K
+    #############################################################
+    age_grid_index = 0
+
+    for (j in (n_L0 + 1):length(var.type)) {
+
+      #############################################################
+      # STEP 2(d)(i) PART 1: At var.type "Fi", we are at a new age point
+      # First, update Z_t density (treatment assignment density)
+      #############################################################
+      if(var.type[j] == "Fi") {
+        age_grid_index = age_grid_index + 1
+
+        num_currently_alive = sum(alive_indicator)
+        if(num_currently_alive == 0) {
+          cat("WARNING: All subjects died before age ", age_grid[age_grid_index], "\n")
+          # Fill remaining ages with 0 survival
+          for(remaining_k in age_grid_index:K) {
+            S_zzstar_mat[remaining_k, it] = 0
+          }
+          break
+        }
+
+        # Compute Z_t LOG-density under both regimes (now returns log-densities)
+        Zt_log_density_trt = get_Zt_density_df(
+          x = rep(fixed.regime.trt[age_grid_index], num_currently_alive),
+          MCdata = L0_data[alive_indicator, , drop = FALSE],
+          BNPModels_df = BNPModels,
+          age_grid_spline_basis = age_grid_spline_basis,
+          bi_Z_vec = bi_Z_vec[alive_indicator],
+          num_MC_samples = num_currently_alive,
+          N = num_outer_clusters,
+          M = num_inner_clusters,
+          num_theta_param = n_L0,
+          num_eta_param = num_longitudinal_spline_coeffs,
+          age_grid_index = age_grid_index,
+          it = it,
+          return_log = TRUE)  # NEW: request log-densities
+
+        Zt_log_density_control = get_Zt_density_df(
+          x = rep(fixed.regime.control[age_grid_index], num_currently_alive),
+          MCdata = L0_data[alive_indicator, , drop = FALSE],
+          BNPModels_df = BNPModels,
+          age_grid_spline_basis = age_grid_spline_basis,
+          bi_Z_vec = bi_Z_vec[alive_indicator],
+          num_MC_samples = num_currently_alive,
+          N = num_outer_clusters,
+          M = num_inner_clusters,
+          num_theta_param = n_L0,
+          num_eta_param = num_longitudinal_spline_coeffs,
+          age_grid_index = age_grid_index,
+          it = it,
+          return_log = TRUE)  # NEW: request log-densities
+
+        # ADD log-densities (instead of multiplying)
+        log_density_sum_trt[alive_indicator, ] =
+          log_density_sum_trt[alive_indicator, , drop = FALSE] + Zt_log_density_trt
+        log_density_sum_control[alive_indicator, ] =
+          log_density_sum_control[alive_indicator, , drop = FALSE] + Zt_log_density_control
+      }
+
+      #############################################################
+      # STEP 2(d)(i) PART 2: Sample L(a_k) under regime z_1(a_k)
+      # "For regime Z(a_k) = z_1(a_k), sample L(a_k)"
+      #############################################################
+      else if(var.type[j] == "Lt") {
+        num_currently_alive = sum(alive_indicator)
+        if(num_currently_alive == 0) break
+
+        # Sample L_t under TREATMENT regime (z_1)
+        # Now passes LOG-densities and receives LOG-densities back
+        Lt_sampled_vec_iter_trt = sample_binary_Lt(
+          MCdata = L0_data[alive_indicator, , drop = FALSE],
+          MClogdensity = as.matrix(log_density_sum_trt[alive_indicator, , drop = FALSE]),
+          BNPModels_df = BNPModels,
+          age_grid_spline_basis = age_grid_spline_basis,
+          bi_L_vec = bi_L_vec[alive_indicator],
+          num_MC_samples = num_currently_alive,
+          N = num_outer_clusters,
+          M = num_inner_clusters,
+          num_theta_param = n_L0,
+          num_eta_param = num_longitudinal_spline_coeffs,
+          age_grid_index = age_grid_index,
+          it = it)
+
+        Lt_sampled_vec_iter_control = sample_binary_Lt(
+          MCdata = L0_data[alive_indicator, , drop = FALSE],
+          MClogdensity = as.matrix(log_density_sum_control[alive_indicator, , drop = FALSE]),
+          BNPModels_df = BNPModels,
+          age_grid_spline_basis = age_grid_spline_basis,
+          bi_L_vec = bi_L_vec[alive_indicator],
+          num_MC_samples = num_currently_alive,
+          N = num_outer_clusters,
+          M = num_inner_clusters,
+          num_theta_param = n_L0,
+          num_eta_param = num_longitudinal_spline_coeffs,
+          age_grid_index = age_grid_index,
+          it = it)
+
+        # ADD log-densities (instead of multiplying)
+        log_density_sum_trt[alive_indicator, ] =
+          log_density_sum_trt[alive_indicator, , drop = FALSE] + Lt_sampled_vec_iter_trt$log_density_df
+        log_density_sum_control[alive_indicator, ] =
+          log_density_sum_control[alive_indicator, , drop = FALSE] + Lt_sampled_vec_iter_control$log_density_df
+      }
+
+      #############################################################
+      # STEP 2(d)(i) PART 3: Sample M(a_k) under regime z_2(a_k)
+      # "For regime Z(a_k) = z_2(a_k), sample M(a_k)"
+      # Then compute survival and update cumulative survival
+      #############################################################
+      else if(var.type[j] == "Mt") {
+        num_currently_alive = sum(alive_indicator)
+        if(num_currently_alive == 0) break
+
+        # Sample M_t under CONTROL regime (z_2)
+        # Now passes LOG-densities and receives LOG-densities back
+        Mt_sampled_vec_iter_control = sample_continuous_Mt(
+          MCdata = L0_data[alive_indicator, , drop = FALSE],
+          MClogdensity = as.matrix(log_density_sum_control[alive_indicator, , drop = FALSE]),
+          BNPModels_df = BNPModels,
+          age_grid_spline_basis = age_grid_spline_basis,
+          bi_M_vec = bi_M_vec[alive_indicator],
+          num_MC_samples = num_currently_alive,
+          N = num_outer_clusters,
+          M = num_inner_clusters,
+          num_theta_param = n_L0,
+          num_eta_param = num_longitudinal_spline_coeffs,
+          age_grid_index = age_grid_index,
+          it = it)
+
+        # ADD log-densities (instead of multiplying)
+        log_density_sum_trt[alive_indicator, ] =
+          log_density_sum_trt[alive_indicator, , drop = FALSE] + Mt_sampled_vec_iter_control$log_density_df
+        log_density_sum_control[alive_indicator, ] =
+          log_density_sum_control[alive_indicator, , drop = FALSE] + Mt_sampled_vec_iter_control$log_density_df
+
+        #############################################################
+        # STEP 2(d)(ii): Compute interval-specific survival probability
+        # p^c_{a_{k-1} -> a_k} = Pr(T >= a_k | T >= a_{k-1}, z_1(a_k), L(a_k), M(a_k), L_0)
+        #
+        # CRITICAL: Survival depends on L_0, current L_t, and current M_t
+        # Build the covariate matrix for survival computation
+        #############################################################
+
+        # Build covariate matrix for survival: [L_0 (without intercept)]
+        MC_Data_for_surv = L0_data[alive_indicator, 2:ncol(L0_data), drop = FALSE]
+
+        # Compute P(survive from a_{k-1} to a_k | covariates, alive at a_{k-1})
+        # Now using LOG-densities
+        conditional_surv_prob_alive = compute_surv_age_grid(
+          MCdata = MC_Data_for_surv,
+          MClogdensity = as.matrix(log_density_sum_trt[alive_indicator, , drop = FALSE]),
+          BNPModels_df = BNPModels,
+          age_grid = age_grid,
+          age_grid_index = age_grid_index,
+          previous_age = previous_age_value,
+          age = age_grid[age_grid_index],
+          num_MC_samples = num_currently_alive,
+          N = num_outer_clusters,
+          M = num_inner_clusters,
+          lambda0_piecewise_exp_model_disjoint_intervals_vec = piecewise_exp_model_disjoint_intervals_vec,
+          num_beta_Cox_model_param = ncol(MC_Data_for_surv),
+          num_lambda_b_param = num_piecewise_lambda_b,
+          it = it)
+
+        # Handle NaN/NA values
+        if(any(is.na(conditional_surv_prob_alive) | is.nan(conditional_surv_prob_alive))) {
+          num_bad = sum(is.na(conditional_surv_prob_alive) | is.nan(conditional_surv_prob_alive))
+          cat("WARNING:", num_bad, "NaN/NA survival probs at age", age_grid[age_grid_index],
+              "- treating as deaths\n")
+          conditional_surv_prob_alive[is.na(conditional_surv_prob_alive) |
+                                        is.nan(conditional_surv_prob_alive)] = 0
+        }
+
+        # Clamp survival probabilities to [0,1]
+        conditional_surv_prob_alive = pmin(pmax(conditional_surv_prob_alive, 0), 1)
+
+        #############################################################
+        # STEP 2(d)(iii): Update cumulative survival probability
+        # S^c(a_k) = S^c(a_{k-1}) * p^c_{a_{k-1} -> a_k}
+        #############################################################
+        cumulative_survival_prob[alive_indicator] =
+          cumulative_survival_prob[alive_indicator] * conditional_surv_prob_alive
+
+        #############################################################
+        # STEP 2(d)(iv): Generate survival indicator
+        # s^c_{a_k} = Bernoulli(p^c_{a_{k-1} -> a_k})
+        #############################################################
+        surv_hat_vec_alive = rbinom(num_currently_alive, 1, conditional_surv_prob_alive)
+
+        # Handle NAs in survival indicator
+        if(any(is.na(surv_hat_vec_alive))) {
+          cat("WARNING:", sum(is.na(surv_hat_vec_alive)), "NAs in survival indicator - treating as deaths\n")
+          surv_hat_vec_alive[is.na(surv_hat_vec_alive)] = 0
+        }
+
+        # Update alive indicator: those who die (s^c_{a_k} = 0) are no longer alive
+        alive_indices = which(alive_indicator)
+        newly_dead = alive_indices[surv_hat_vec_alive == 0]
+        if(length(newly_dead) > 0) {
+          alive_indicator[newly_dead] = FALSE
+          cumulative_survival_prob[newly_dead] = 0  # Dead subjects have S^c = 0
+        }
+
+        # Update previous_age for next interval
+        previous_age_value = age_grid[age_grid_index]
+
+        #############################################################
+        # STEP 2(e): Store the mean survival probability at this age
+        # S_{z1,z2}^{(B+q)}(a_K) = (1/C*) * sum_{c=1}^{C*} S^c(a_K)
+        #############################################################
+        S_zzstar_mat[age_grid_index, it] = mean(cumulative_survival_prob)
+      }
+    }
+  }
+
+  return(S_zzstar_mat)
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+compute_IDE = function(S_10, S_00){
+  return(S_10 - S_00)
+}
+
+compute_IIE = function(S_11, S_10){
+  return(S_11 - S_10)
+}
+
+
+
+
+compute_total_effects = function(S_11, S_00){
+  return(S_11 - S_00)
+}
+
+
+
+# Returns data frame with age-specific posterior summaries
+calculate_95bayesian_credible_interval  = function(effect_matrix, age_grid){
+    # effect_matrix: rows = ages, columns = posterior iterations
+    # age_grid: vector of ages corresponding to rows
+
+    n_ages = nrow(effect_matrix)
+
+    # Initialize result data frame
+    result_df = data.frame(
+      Age = age_grid,
+      Posterior_Mean = numeric(n_ages),
+      Posterior_Median = numeric(n_ages),
+      Lower_95CI = numeric(n_ages),
+      Upper_95CI = numeric(n_ages)
+    )
+
+    # Compute summaries for each age (row)
+    for(i in 1:n_ages) {
+      posterior_samples = as.numeric(effect_matrix[i, ])
+
+      result_df$Posterior_Mean[i] = round(mean(posterior_samples), 4)
+      result_df$Posterior_Median[i] = round(median(posterior_samples), 4)
+
+      quantiles = quantile(posterior_samples, c(0.025, 0.975))
+      result_df$Lower_95CI[i] = round(quantiles[1], 4)
+      result_df$Upper_95CI[i] = round(quantiles[2], 4)
+    }
+
+    return(result_df)
+  }
+  
+
+  
+
+
+library(tidyr)
+
+plot_ConfInt <-function(conf_int_mat) { 
+  conf_int_df = data.frame(conf_int_mat)
+  conf_int_df$CI <- 1:nrow(conf_int_df)
+  ci_long <- gather(conf_int_df, key = "Bound", value = "Value", -CI)
+  ggplot(ci_long, aes(x = CI, ymin = Value, ymax = Value, color = Bound )) +
+    geom_errorbar(width = 0.2)+
+    labs(x = "Visits", y = "Confidence/Credible Intervals")+
+    scale_color_manual(values = c("lower" = "red", "upper" = "blue")) +
+    theme_minimal()
+  
+}
+
+
+
+
+
+
+
+
+
+
+```
+
+
+
+
+
+
+
+
+
+
+## Function calls
+
+
+
+```{r}
+
+
+#################################################################################
+#...................FUNCTION CALL................................#
+
+
+
+# Create input_varType1 dynamically based on num_Bin_L0 and num_Cont_L0
+# Structure: 1 intercept + num_Bin_L0 binary + num_Cont_L0 continuous + longitudinal (Fi, Lt, Mt)
+input_varType1 = c(rep("L0", 1 + num_Bin_L0 + num_Cont_L0),
+                   rep(c("Fi", "Lt", "Mt"), length(knots)))
+
+
+input_age_grid = knots
+                                
+                    
+                  
+
+
+S_zzstar = MCInteg(var.type = input_varType1,
+                                    BNPModels = posterior_samples_long,
+                                    fixed.regime.trt = rep(1, length(knots)),
+                                    fixed.regime.control = rep(0, length(knots)),
+                                    age_grid = input_age_grid,
+                                    piecewise_exp_model_disjoint_intervals_vec = v_b, 
+                                    num_piecewise_lambda_b = B,         #B: num of lambda_b's
+                                    num_longitudinal_spline_coeffs = length(knots),
+                                    J=10000, 
+                                    Ndraws= 1000, 
+                                    #Keepevery = 5,
+                                    num_outer_clusters =10,
+                                    num_inner_clusters=4,
+                                    num_Bin_L0 = 4, 
+                                    num_Cont_L0 = 4)
+plot(as.numeric(S_zzstar[4,]))
+
+plot(as.numeric(S_zzstar[6,]))
+
+plot(as.numeric(S_zzstar[8,]))
+
+plot(as.numeric(S_zzstar[10,]))
+
+
+S_zz = MCInteg(var.type = input_varType1,
+                                    BNPModels = posterior_samples_long,
+                                    fixed.regime.trt = rep(1, length(knots)),
+                                    fixed.regime.control = rep(1, length(knots)),
+                                    age_grid = input_age_grid,
+                                    piecewise_exp_model_disjoint_intervals_vec = v_b, 
+                                    num_piecewise_lambda_b = B,         #B: num of lambda_b's
+                                    num_longitudinal_spline_coeffs = length(knots),
+                                    J=10000, 
+                                    Ndraws= 1000, 
+                                    #Keepevery = 5,
+                                    num_outer_clusters =10,
+                                    num_inner_clusters=4,
+                                    num_Bin_L0 = 4, 
+                                    num_Cont_L0 = 4)
+plot(as.numeric(S_zz[4,]))
+
+plot(as.numeric(S_zz[6,]))
+
+plot(as.numeric(S_zz[8,]))
+
+plot(as.numeric(S_zz[10,]))
+
+
+
+
+S_zstarzstar = MCInteg(var.type = input_varType1,
+                                    BNPModels = posterior_samples_long,
+                                    fixed.regime.trt = rep(0, length(knots)),
+                                    fixed.regime.control = rep(0, length(knots)),
+                                    age_grid = input_age_grid,
+                                    piecewise_exp_model_disjoint_intervals_vec = v_b, 
+                                    num_piecewise_lambda_b = B,         #B: num of lambda_b's
+                                    num_longitudinal_spline_coeffs = length(knots),
+                                    J=10000, 
+                                    Ndraws= 1000, 
+                                    #Keepevery = 5,
+                                    num_outer_clusters =10,
+                                    num_inner_clusters=4,
+                                    num_Bin_L0 = 4, 
+                                    num_Cont_L0 = 4)
+plot(as.numeric(S_zstarzstar[4,]))
+
+plot(as.numeric(S_zstarzstar[6,]))
+
+plot(as.numeric(S_zstarzstar[8,]))
+
+plot(as.numeric(S_zstarzstar[10,]))
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+```
+
+
+
+
+### Survival Probability Posterior Means Table
+
+```{r}
+# Calculate posterior means for S_zzstar, S_zz, and S_zstarzstar at each age
+S_zzstar_means <- apply(S_zzstar, 1, mean)
+S_zz_means <- apply(S_zz, 1, mean)
+S_zstarzstar_means <- apply(S_zstarzstar, 1, mean)
+
+# Create summary table
+survival_probs_table <- data.frame(
+  Age = input_age_grid,
+  S_zzstar = round(S_zzstar_means, 4),
+  S_zz = round(S_zz_means, 4),
+  S_zstarzstar = round(S_zstarzstar_means, 4)
+)
+
+# Display table
+cat("\n=== Survival Probability Posterior Means by Age ===\n")
+print(survival_probs_table)
+
+# Display with kable for nicer formatting
+library(knitr)
+kable(survival_probs_table,
+      caption = "Posterior Means of Survival Probabilities by Age",
+      col.names = c("Age", "S(z,z*)", "S(z,z)", "S(z*,z*)"))
+```
+
+
+
+
+
+### Direct Effects PIDE
+
+```{r}
+IDE = compute_IDE(S_zzstar, S_zstarzstar)
+head(as.data.frame(IDE[,1:10]))
+IDE_CI = calculate_95bayesian_credible_interval(IDE, input_age_grid)
+IDE_CI
+cat("The posterior proportion of IDE < 0 is: ",mean(IDE<0), "\n" )
+
+
+ 
+```
+
+
+
+### Indirect Effects PJIIE
+
+```{r}
+IIE = compute_IIE(S_zz, S_zzstar)
+head(as.data.frame(IIE[,1:10]))
+IIE_CI = calculate_95bayesian_credible_interval(IIE, input_age_grid)
+IIE_CI
+cat("The posterior proportion of PJIIE < 0 is: ",mean(IIE<0), "\n" )
+
+
+
+
+```
+
+
+### Total Effects PCE
+
+```{r}
+TE = compute_total_effects(S_zz, S_zstarzstar)
+head(as.data.frame(TE[,1:10]))
+TE_CI = calculate_95bayesian_credible_interval(TE, input_age_grid)
+TE_CI
+cat("The posterior proportion of PCE < 0 is: ",mean(TE<0), "\n" )
+
+
+
+
+
+
+
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+### Summary Table and Visualization
+
+```{r}
+# Calculate posterior summaries for each age and effect type
+library(xtable)
+
+# Use updated function to get summaries for all ages at once
+IDE_summary = calculate_95bayesian_credible_interval(IDE, input_age_grid)
+IIE_summary = calculate_95bayesian_credible_interval(IIE, input_age_grid)
+TE_summary = calculate_95bayesian_credible_interval(TE, input_age_grid)
+
+# Display individual summary tables
+cat("\n=== Direct Effects (IDE) Summary ===\n")
+print(IDE_summary)
+
+cat("\n=== Indirect Effects (IIE) Summary ===\n")
+print(IIE_summary)
+
+cat("\n=== Total Effects (TE) Summary ===\n")
+print(TE_summary)
+
+# Create combined results table with formatted strings for LaTeX
+n_ages = length(input_age_grid)
+results_table = data.frame(
+  Age = input_age_grid,
+  DirectEffect = sprintf("%.4f (%.4f, %.4f)",
+                         IDE_summary$Posterior_Mean,
+                         IDE_summary$Lower_95CI,
+                         IDE_summary$Upper_95CI),
+  IndirectEffect = sprintf("%.4f (%.4f, %.4f)",
+                           IIE_summary$Posterior_Mean,
+                           IIE_summary$Lower_95CI,
+                           IIE_summary$Upper_95CI),
+  TotalEffect = sprintf("%.4f (%.4f, %.4f)",
+                        TE_summary$Posterior_Mean,
+                        TE_summary$Lower_95CI,
+                        TE_summary$Upper_95CI),
+  stringsAsFactors = FALSE
+)
+
+# Rename columns for plotting compatibility
+IDE_plot = data.frame(
+  Age = IDE_summary$Age,
+  Mean = IDE_summary$Posterior_Mean,
+  Lower = IDE_summary$Lower_95CI,
+  Upper = IDE_summary$Upper_95CI
+)
+
+IIE_plot = data.frame(
+  Age = IIE_summary$Age,
+  Mean = IIE_summary$Posterior_Mean,
+  Lower = IIE_summary$Lower_95CI,
+  Upper = IIE_summary$Upper_95CI
+)
+
+TE_plot = data.frame(
+  Age = TE_summary$Age,
+  Mean = TE_summary$Posterior_Mean,
+  Lower = TE_summary$Lower_95CI,
+  Upper = TE_summary$Upper_95CI
+)
+
+# Display table in R Markdown output
+library(knitr)
+kable(results_table, caption = "Causal Effect Estimates by Age")
+
+# Generate LaTeX table and save to file
+latex_table = xtable(results_table,
+                     caption = "Causal Effect Estimates by Age: Posterior Mean (95\\% Credible Interval)",
+                     label = "tab:causal_effects",
+                     align = c("l", "c", "c", "c", "c"))
+
+# Save LaTeX table to file
+latex_table_output = print(latex_table,
+                           include.rownames = FALSE,
+                           sanitize.text.function = identity,
+                           caption.placement = "top",
+                           print.results = FALSE)
+
+write(latex_table_output, file = "causal_effects_table.tex")
+cat("LaTeX table saved to: causal_effects_table.tex\n")
+
+```
+
+
+### Effect Plots
+
+```{r fig.width=15, fig.height=5, fig.keep='all'}
+# Determine common Y-axis limits for all three plots
+common_ylim = range(c(IDE_plot$Lower, IDE_plot$Upper,
+                      IIE_plot$Lower, IIE_plot$Upper,
+                      TE_plot$Lower, TE_plot$Upper))
+
+# Create 1x3 panel plot for display in R Markdown
+par(mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+
+# Plot 1: Direct Effects (IDE)
+plot(IDE_plot$Age, IDE_plot$Mean, type = "l", lwd = 2, col = "black",
+     xlab = "Age", ylab = "Effect Estimate",
+     main = "Direct Effects (IDE) by Age",
+     ylim = common_ylim,
+     las = 1)
+
+# Add credible interval band
+polygon(c(IDE_plot$Age, rev(IDE_plot$Age)),
+        c(IDE_plot$Lower, rev(IDE_plot$Upper)),
+        col = "grey80", border = NA)
+
+# Redraw mean line on top
+lines(IDE_plot$Age, IDE_plot$Mean, lwd = 2, col = "black")
+
+# Add horizontal dotted line at Y = 0
+abline(h = 0, lty = 3, col = "black", lwd = 1.5)
+
+# Add points at actual age grid values
+points(IDE_plot$Age, IDE_plot$Mean, pch = 19, cex = 1, col = "black")
+
+# Add grid
+grid(col = "grey90", lty = 1)
+
+
+# Plot 2: Indirect Effects (IIE)
+plot(IIE_plot$Age, IIE_plot$Mean, type = "l", lwd = 2, col = "black",
+     xlab = "Age", ylab = "Effect Estimate",
+     main = "Indirect Effects (IIE) by Age",
+     ylim = common_ylim,
+     las = 1)
+
+# Add credible interval band
+polygon(c(IIE_plot$Age, rev(IIE_plot$Age)),
+        c(IIE_plot$Lower, rev(IIE_plot$Upper)),
+        col = "grey80", border = NA)
+
+# Redraw mean line on top
+lines(IIE_plot$Age, IIE_plot$Mean, lwd = 2, col = "black")
+
+# Add horizontal dotted line at Y = 0
+abline(h = 0, lty = 3, col = "black", lwd = 1.5)
+
+# Add points at actual age grid values
+points(IIE_plot$Age, IIE_plot$Mean, pch = 19, cex = 1, col = "black")
+
+# Add grid
+grid(col = "grey90", lty = 1)
+
+
+# Plot 3: Total Effects (TE)
+plot(TE_plot$Age, TE_plot$Mean, type = "l", lwd = 2, col = "black",
+     xlab = "Age", ylab = "Effect Estimate",
+     main = "Total Effects (TE) by Age",
+     ylim = common_ylim,
+     las = 1)
+
+# Add credible interval band
+polygon(c(TE_plot$Age, rev(TE_plot$Age)),
+        c(TE_plot$Lower, rev(TE_plot$Upper)),
+        col = "grey80", border = NA)
+
+# Redraw mean line on top
+lines(TE_plot$Age, TE_plot$Mean, lwd = 2, col = "black")
+
+# Add horizontal dotted line at Y = 0
+abline(h = 0, lty = 3, col = "black", lwd = 1.5)
+
+# Add points at actual age grid values
+points(TE_plot$Age, TE_plot$Mean, pch = 19, cex = 1, col = "black")
+
+# Add grid
+grid(col = "grey90", lty = 1)
+
+# Reset par
+par(mfrow = c(1, 1))
+
+
+# Save plots as PDF for manuscript
+pdf("causal_effects_plots.pdf", width = 15, height = 5)
+par(mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+
+# Plot 1: Direct Effects (IDE)
+plot(IDE_plot$Age, IDE_plot$Mean, type = "l", lwd = 2, col = "black",
+     xlab = "Age", ylab = "Effect Estimate",
+     main = "Direct Effects (IDE) by Age",
+     ylim = common_ylim,
+     las = 1)
+
+polygon(c(IDE_plot$Age, rev(IDE_plot$Age)),
+        c(IDE_plot$Lower, rev(IDE_plot$Upper)),
+        col = "grey80", border = NA)
+
+lines(IDE_plot$Age, IDE_plot$Mean, lwd = 2, col = "black")
+
+# Add horizontal dotted line at Y = 0
+abline(h = 0, lty = 3, col = "black", lwd = 1.5)
+
+# Add points at actual age grid values
+points(IDE_plot$Age, IDE_plot$Mean, pch = 19, cex = 1, col = "black")
+
+grid(col = "grey90", lty = 1)
+
+# Plot 2: Indirect Effects (IIE)
+plot(IIE_plot$Age, IIE_plot$Mean, type = "l", lwd = 2, col = "black",
+     xlab = "Age", ylab = "Effect Estimate",
+     main = "Indirect Effects (IIE) by Age",
+     ylim = common_ylim,
+     las = 1)
+
+polygon(c(IIE_plot$Age, rev(IIE_plot$Age)),
+        c(IIE_plot$Lower, rev(IIE_plot$Upper)),
+        col = "grey80", border = NA)
+
+lines(IIE_plot$Age, IIE_plot$Mean, lwd = 2, col = "black")
+
+# Add horizontal dotted line at Y = 0
+abline(h = 0, lty = 3, col = "black", lwd = 1.5)
+
+# Add points at actual age grid values
+points(IIE_plot$Age, IIE_plot$Mean, pch = 19, cex = 1, col = "black")
+
+grid(col = "grey90", lty = 1)
+
+# Plot 3: Total Effects (TE)
+plot(TE_plot$Age, TE_plot$Mean, type = "l", lwd = 2, col = "black",
+     xlab = "Age", ylab = "Effect Estimate",
+     main = "Total Effects (TE) by Age",
+     ylim = common_ylim,
+     las = 1)
+
+polygon(c(TE_plot$Age, rev(TE_plot$Age)),
+        c(TE_plot$Lower, rev(TE_plot$Upper)),
+        col = "grey80", border = NA)
+
+lines(TE_plot$Age, TE_plot$Mean, lwd = 2, col = "black")
+
+# Add horizontal dotted line at Y = 0
+abline(h = 0, lty = 3, col = "black", lwd = 1.5)
+
+# Add points at actual age grid values
+points(TE_plot$Age, TE_plot$Mean, pch = 19, cex = 1, col = "black")
+
+grid(col = "grey90", lty = 1)
+
+dev.off()
+cat("Plot saved to: causal_effects_plots.pdf\n")
+
+```
+
+
+### Posterior Proportion of Positive Effects by Age
+
+```{r}
+# Calculate posterior proportion of positive effects at each age
+# For each age (row), compute the proportion of posterior draws > 0
+
+calculate_posterior_prop_positive = function(effect_matrix, age_grid) {
+  n_ages = nrow(effect_matrix)
+
+  prop_positive = numeric(n_ages)
+  for(i in 1:n_ages) {
+    posterior_samples = as.numeric(effect_matrix[i, ])
+    prop_positive[i] = round(mean(posterior_samples > 0), 4)
+  }
+
+  return(data.frame(Age = age_grid, Prop_Positive = prop_positive))
+}
+
+# Compute proportion of positive effects for each effect type
+IDE_prop_positive = calculate_posterior_prop_positive(IDE, input_age_grid)
+IIE_prop_positive = calculate_posterior_prop_positive(IIE, input_age_grid)
+TE_prop_positive = calculate_posterior_prop_positive(TE, input_age_grid)
+
+# Create combined table
+prop_positive_table = data.frame(
+  Age = input_age_grid,
+  IDE_Prop_Positive = IDE_prop_positive$Prop_Positive,
+  IIE_Prop_Positive = IIE_prop_positive$Prop_Positive,
+  TE_Prop_Positive = TE_prop_positive$Prop_Positive
+)
+
+# Display table in R Markdown output
+cat("\n=== Posterior Proportion of Positive Effects by Age ===\n")
+print(prop_positive_table)
+
+kable(prop_positive_table,
+      caption = "Posterior Proportion of Positive Effects by Age",
+      col.names = c("Age", "IDE P(Effect > 0)", "IIE P(Effect > 0)", "TE P(Effect > 0)"))
+
+# Generate LaTeX table and save to file
+latex_prop_table = xtable(prop_positive_table,
+                          caption = "Posterior Proportion of Positive Effects by Age",
+                          label = "tab:prop_positive_effects",
+                          align = c("l", "c", "c", "c", "c"),
+                          digits = 4)
+
+# Save LaTeX table to file
+latex_prop_table_output = print(latex_prop_table,
+                                 include.rownames = FALSE,
+                                 sanitize.text.function = identity,
+                                 caption.placement = "top",
+                                 print.results = FALSE)
+
+write(latex_prop_table_output, file = "posterior_prop_positive_effects.tex")
+cat("LaTeX table saved to: posterior_prop_positive_effects.tex\n")
+
+```
